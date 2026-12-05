@@ -64,3 +64,9 @@ class ProtocolBus(ABC):
     @abstractmethod
     def get_foreground_app(self) -> ForegroundApp:
         ...
+
+    def get_app_version(self, package: str) -> str:
+        return ""
+
+    def get_device_id(self) -> str:
+        return ""

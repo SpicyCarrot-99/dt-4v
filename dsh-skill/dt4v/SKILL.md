@@ -26,11 +26,13 @@ description: 通过 DT-4V（双轨四层超低延迟 Android 视觉操控引擎�
   ```bash
   python3 -m src.cli snapshot --out snapshot.png
   ```
-- **启动 Track A 实时像素闭环 / 通用策略 / 双轨自动切轨 / 压测 / 单测**：
+- **启动 Track A 实时像素闭环 / 通用策略 / 双轨自动切轨 / Shell 状态与重置 / 压测 / 单测**：
   ```bash
   python3 -m src.cli track-a --policy flows/track_a_policy.example.yaml --hz 25
   python3 -m src.cli track-a --template roi_template.png --hz 25
   python3 -m src.cli auto --flow flows/demo_settings.yaml
+  python3 -m src.cli shell status
+  python3 -m src.cli shell reset --all
   python3 bench/bench_latency.py
   pytest tests/ -v
   ```
@@ -43,4 +45,4 @@ description: 通过 DT-4V（双轨四层超低延迟 Android 视觉操控引擎�
 1. **红区与隐私保护**：严禁在微信聊天页、银行/支付 App 中未经用户确认注入点击；操作前先通过 `Intent` 切到目标页面或向用户确认。
 2. **VLM 配置**：实机未配置 `.env` 中的 `DT4V_L15_*` 或 `DT4V_L2_*` 时，引擎会安全拦截而非盲点 `(500, 500)`。
 3. **小米 / HyperOS 设备**：无论 ADB 还是 Shizuku，均需在开发者选项开启「USB 调试（安全设置）」。
-4. **Shell-Main 在线校准（`src/shell/`）**：Track B 自动启用 `M_geo` 仿射校准与 `16×24 W_grid` 网格避坑（随 `dt4v_utg.db` 持久化，支持版本失效与 14 天半衰期衰减）。
+4. **Shell-Main 在线校准（`src/shell/`）**：Track B 自动启用 `M_geo` 仿射校准与 `16×24 W_grid` 网格避坑（随 `dt4v_utg.db` 持久化，自动识别 `app_version` 与 `device_id` 实现版本/设备隔离与 14 天半衰期衰减；可通过 `python3 -m src.cli shell status` / `shell reset --all` 查看或重置）。

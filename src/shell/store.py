@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import sqlite3
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -343,6 +343,102 @@ class ShellMemoryStore:
         for h in pruned_hashes:
             self._grid_cache.pop((package, activity, h), None)
             self._page_skeletons[page_key].pop(h, None)
+
+    def list_geo_records(self, package: Optional[str] = None) -> List[Dict[str, Any]]:
+        if package is None:
+            rows = self.conn.execute(
+                """
+                SELECT device_id, package, orientation_bucket, app_version, sample_count, updated_at
+                FROM shell_geo_calibrations
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT device_id, package, orientation_bucket, app_version, sample_count, updated_at
+                FROM shell_geo_calibrations
+                WHERE package=?
+                ORDER BY updated_at DESC
+                """,
+                (package,),
+            ).fetchall()
+        return [
+            {
+                "device_id": str(r[0]),
+                "package": str(r[1]),
+                "orientation_bucket": str(r[2]),
+                "app_version": str(r[3] or ""),
+                "sample_count": int(r[4]),
+                "updated_at": float(r[5]),
+            }
+            for r in rows
+        ]
+
+    def list_grid_summary(self, package: Optional[str] = None) -> List[Dict[str, Any]]:
+        if package is None:
+            rows = self.conn.execute(
+                """
+                SELECT package, activity, skeleton_hash, app_version, update_count, updated_at
+                FROM shell_grid_weights
+                ORDER BY updated_at DESC
+                """
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT package, activity, skeleton_hash, app_version, update_count, updated_at
+                FROM shell_grid_weights
+                WHERE package=?
+                ORDER BY updated_at DESC
+                """,
+                (package,),
+            ).fetchall()
+        return [
+            {
+                "package": str(r[0]),
+                "activity": str(r[1]),
+                "skeleton_hash": str(r[2]),
+                "app_version": str(r[3] or ""),
+                "update_count": int(r[4]),
+                "updated_at": float(r[5]),
+            }
+            for r in rows
+        ]
+
+    def reset_memory(self, package: Optional[str] = None) -> Dict[str, int]:
+        cur = self.conn.cursor()
+        if package is None:
+            cur.execute("DELETE FROM shell_geo_calibrations")
+            geo_deleted = cur.rowcount
+            cur.execute("DELETE FROM shell_geo_samples")
+            samples_deleted = cur.rowcount
+            cur.execute("DELETE FROM shell_grid_weights")
+            grid_deleted = cur.rowcount
+            self.conn.commit()
+            self._geo_cache.clear()
+            self._grid_cache.clear()
+            self._page_skeletons.clear()
+        else:
+            cur.execute("DELETE FROM shell_geo_calibrations WHERE package=?", (package,))
+            geo_deleted = cur.rowcount
+            cur.execute("DELETE FROM shell_geo_samples WHERE package=?", (package,))
+            samples_deleted = cur.rowcount
+            cur.execute("DELETE FROM shell_grid_weights WHERE package=?", (package,))
+            grid_deleted = cur.rowcount
+            self.conn.commit()
+            for k in [k for k in self._geo_cache if k[1] == package]:
+                self._geo_cache.pop(k, None)
+            for k in [k for k in self._grid_cache if k[0] == package]:
+                self._grid_cache.pop(k, None)
+            for k in [k for k in self._page_skeletons if k[0] == package]:
+                self._page_skeletons.pop(k, None)
+
+        return {
+            "geo_calibrations": max(0, int(geo_deleted)),
+            "geo_samples": max(0, int(samples_deleted)),
+            "grid_weights": max(0, int(grid_deleted)),
+        }
 
     def close(self) -> None:
         if self._owns_conn:

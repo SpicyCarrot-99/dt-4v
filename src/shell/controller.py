@@ -177,15 +177,34 @@ class ShellController:
         app_version: str = "",
         weight: float = 1.0,
     ) -> bool:
+        clean_orient = orientation_bucket
+        for suffix in ("|l15", "|l2"):
+            if clean_orient.endswith(suffix):
+                clean_orient = clean_orient[: -len(suffix)]
+                break
         return self.geo.update(
             pred_xy=pred_pt,
             true_xy=true_pt,
             device_id=device_id,
             package=package,
-            orientation_bucket=self._geo_bucket(orientation_bucket, tier),
+            orientation_bucket=self._geo_bucket(clean_orient, tier),
             app_version=app_version,
             weight=weight,
         )
+
+    def inspect_status(self, package: Optional[str] = None) -> Dict[str, Any]:
+        geo_records = self.store.list_geo_records(package=package)
+        grid_records = self.store.list_grid_summary(package=package)
+        return {
+            "db_exists": True,
+            "geo_count": len(geo_records),
+            "grid_count": len(grid_records),
+            "geo_records": geo_records,
+            "grid_records": grid_records,
+        }
+
+    def reset_memory(self, package: Optional[str] = None) -> Dict[str, int]:
+        return self.store.reset_memory(package=package)
 
     def stats(self) -> Dict[str, float]:
         if not self.overhead_samples_ms:

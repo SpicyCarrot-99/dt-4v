@@ -41,6 +41,9 @@ class DT4VEngine:
         safety_guard: Optional[SafetyGuard] = None,
         confirm_callback: Optional[Any] = cli_confirm_callback,
         humanize: bool = True,
+        device_id: str = "default",
+        enable_shell: bool = True,
+        app_version_provider: Optional[Any] = None,
     ) -> None:
         self.video = video_source
         self.touch = touch_bus
@@ -48,6 +51,8 @@ class DT4VEngine:
         self.utg = utg or SQLiteUTG("dt4v_utg.db")
         self.arbitrator = arbitrator or TrackArbitrator()
         self.safety = safety_guard or SafetyGuard()
+        if app_version_provider is None:
+            app_version_provider = getattr(protocol_bus, "get_app_version", None)
         self.track_b = TrackBRunner(
             video_source=self.video,
             touch_bus=self.touch,
@@ -56,6 +61,9 @@ class DT4VEngine:
             safety_guard=self.safety,
             confirm_callback=confirm_callback,
             humanize=humanize,
+            device_id=device_id,
+            enable_shell=enable_shell,
+            app_version_provider=app_version_provider,
         )
 
     def run_auto(

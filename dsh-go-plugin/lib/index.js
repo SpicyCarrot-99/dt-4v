@@ -9,6 +9,7 @@ const STATE_DIR = join(HERE, '..', 'state')
 const STATE_PATH = join(STATE_DIR, 'settings.json')
 
 const DEFAULT_FLOW = 'flows/demo_settings.yaml'
+const DEFAULT_POLICY = 'flows/track_a_policy.example.yaml'
 const TIMEOUT_MS = (() => {
   const n = Number(process.env.DT4V_TIMEOUT_MS)
   return Number.isFinite(n) && n > 0 ? n : 180_000
@@ -65,17 +66,39 @@ function resolvePython(home) {
   return process.platform === 'win32' ? 'python' : 'python3'
 }
 
+function isTrackAPolicyYaml(filePath, filename) {
+  try {
+    const content = readFileSync(filePath, 'utf8')
+    return /^rules\s*:/m.test(content) && !/^steps\s*:/m.test(content)
+  } catch {
+    return /policy/i.test(filename)
+  }
+}
+
 function listFlows(home) {
   const flowsDir = join(home, 'flows')
   try {
     const files = readdirSync(flowsDir)
-      .filter((f) => f.endsWith('.yaml') || f.endsWith('.yml'))
+      .filter((f) => (f.endsWith('.yaml') || f.endsWith('.yml')) && !isTrackAPolicyYaml(join(flowsDir, f), f))
       .slice(0, 24)
     if (files.length > 0) {
       return files.map((f) => ({ label: f, value: `flows/${f}` }))
     }
   } catch {}
   return [{ label: 'demo_settings.yaml', value: DEFAULT_FLOW }]
+}
+
+function listPolicies(home) {
+  const flowsDir = join(home, 'flows')
+  try {
+    const files = readdirSync(flowsDir)
+      .filter((f) => (f.endsWith('.yaml') || f.endsWith('.yml')) && isTrackAPolicyYaml(join(flowsDir, f), f))
+      .slice(0, 24)
+    if (files.length > 0) {
+      return files.map((f) => ({ label: f, value: `flows/${f}` }))
+    }
+  } catch {}
+  return [{ label: 'track_a_policy.example.yaml', value: DEFAULT_POLICY }]
 }
 
 // Shared runtime state across features & session.tab; drafts stay per-session
@@ -88,6 +111,7 @@ const shared = (() => {
     status: 'idle',
     goal: '',
     flow: saved.flow || DEFAULT_FLOW,
+    policy: saved.policy || DEFAULT_POLICY,
     serial: saved.serial || '',
     transport: saved.transport || 'auto',
     dt4vHome: saved.dt4vHome || '',
@@ -163,6 +187,39 @@ function probeAsync(signal) {
           shared.error = '探测输出解析失败'
           resolvePromise({ ok: false })
         }
+      },
+    )
+    if (signal) {
+      signal.addEventListener('abort', () => killChildTree(child), { once: true })
+    }
+  })
+}
+
+function shellStatusAsync(signal) {
+  const home = resolveDt4vHome()
+  const py = resolvePython(home)
+  return new Promise((resolvePromise) => {
+    const child = execFile(
+      py,
+      ['-u', '-m', 'src.cli', 'shell', 'status'],
+      { cwd: home, timeout: 18_000, windowsHide: true },
+      (err, stdout, stderr) => {
+        if (err) {
+          const msg = `Shell 状态查询失败：${(stderr || err.message).slice(0, 200)}`
+          pushLog(msg)
+          return resolvePromise({ ok: false, summary: msg })
+        }
+        const out = String(stdout ?? '').trim()
+        let summary = out
+        try {
+          const info = JSON.parse(out)
+          const entries = Array.isArray(info.entries) ? info.entries.length : (info.count ?? info.total ?? '')
+          summary = entries !== '' ? `Shell 记忆条目: ${entries}` : out.slice(0, 160)
+        } catch {
+          summary = out.split(/\r?\n/)[0]?.slice(0, 160) || 'Shell 状态已获取'
+        }
+        pushLog(`[shell status] ${summary}`)
+        resolvePromise({ ok: true, summary })
       },
     )
     if (signal) {
@@ -264,7 +321,15 @@ function startCliTask(args, label, onJsonLine) {
 
 function buildView(caps) {
   const zh = !String(caps?.locale).startsWith('en')
-  const flows = listFlows(resolveDt4vHome())
+  const home = resolveDt4vHome()
+  const flows = listFlows(home)
+  if (!flows.some((f) => f.value === shared.flow)) {
+    shared.flow = flows[0].value
+  }
+  const policies = listPolicies(home)
+  if (!policies.some((p) => p.value === shared.policy)) {
+    shared.policy = policies[0].value
+  }
   const children = [
     {
       type: 'list',
@@ -365,12 +430,27 @@ function buildView(caps) {
         onChange: 'toggleHumanize',
       },
       {
+        type: 'select',
+        label: zh ? 'Track A 策略 (YAML)' : 'Track A Policy (YAML)',
+        value: { $: 'data.policy' },
+        options: policies,
+        onChange: 'pickPolicy',
+      },
+      {
         type: 'actions',
         items: [
           { label: zh ? '抓帧自检' : 'Snapshot', action: 'runSnap', icon: 'camera' },
           { label: zh ? '延迟压测' : 'Bench', action: 'runBench', icon: 'chart' },
           { label: zh ? '复制日志' : 'Copy', action: 'copyOut', icon: 'copy' },
           { label: zh ? '放输入框' : 'To Box', action: 'insertOut', icon: 'paste' },
+        ],
+      },
+      {
+        type: 'actions',
+        items: [
+          { label: zh ? '运行 Track A 策略' : 'Run Track A', action: 'runPolicy', icon: 'play' },
+          { label: zh ? 'Shell 状态' : 'Shell Status', action: 'shellStatus', icon: 'info' },
+          { label: zh ? '重置 Shell' : 'Reset Shell', action: 'requestShellReset', icon: 'warning' },
         ],
       },
     ],
@@ -418,6 +498,7 @@ export function apply(ctx) {
             fgSummary: shared.fgSummary,
             goal: drafts.get(key) ?? shared.goal ?? '',
             flow: shared.flow,
+            policy: shared.policy,
             serial: shared.serial,
             transport: shared.transport,
             dt4vHome: shared.dt4vHome,
@@ -456,6 +537,14 @@ export function apply(ctx) {
             saveSettings({ flow: val })
           }
           return { toast: val || '已更新流程' }
+        },
+        pickPolicy: (scope, event) => {
+          const val = String(readEventValue(event) ?? '')
+          if (val) {
+            shared.policy = val
+            saveSettings({ policy: val })
+          }
+          return { toast: val || '已更新 Track A 策略' }
         },
         editSerial: (scope, event) => {
           const val = readEventValue(event)
@@ -525,8 +614,33 @@ export function apply(ctx) {
           const pending = shared.pendingSensitive
           if (!pending) return { toast: '没有待确认的敏感操作' }
           shared.pendingSensitive = null
-          startCliTask([...pending.args, '--confirm-sensitive'], `${pending.label}（已人工放行）`)
+          const nextArgs = pending.appendConfirmFlag === false
+            ? [...pending.args]
+            : [...pending.args, '--confirm-sensitive']
+          startCliTask(nextArgs, `${pending.label}（已人工放行）`)
           return { toast: '已人工确认并重试', refresh: true }
+        },
+        runPolicy: () => {
+          const args = ['-m', 'src.cli', 'track-a', '--policy', shared.policy, '--transport', shared.transport || 'auto']
+          if (shared.mock) args.push('--mock')
+          if (shared.serial) args.push('--serial', shared.serial)
+          startCliTask(args, `运行 Track A 策略 ${shared.policy}`)
+          return { toast: '已启动 Track A 策略', refresh: true }
+        },
+        shellStatus: () => ({
+          pending: { label: '正在查询 Shell 状态…', timeoutMs: 20_000 },
+          result: async (signal) => {
+            const res = await shellStatusAsync(signal)
+            return { toast: res.summary, refresh: true }
+          },
+        }),
+        requestShellReset: () => {
+          shared.pendingSensitive = {
+            args: ['-m', 'src.cli', 'shell', 'reset', '--all'],
+            label: '重置全部 Shell 校准记忆',
+            appendConfirmFlag: false,
+          }
+          return { toast: '请点击上方「确认放行敏感操作」完成重置', refresh: true }
         },
         runSnap: () => {
           const args = ['-m', 'src.cli', 'snapshot', '--out', 'snapshot.png', '--preview-b64', '--transport', shared.transport || 'auto']

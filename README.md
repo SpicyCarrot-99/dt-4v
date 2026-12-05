@@ -9,7 +9,7 @@
   - `AdbProtocolBridge` / `ShizukuProtocolBridge`：Intent 短路与轻量前台包名探测（兼容 Android 17）。
 - **切轨仲裁 (`src/arbitrator.py`)**：基于前台包名 + 8×12 区块差异熵，零模型开销在 Track A / Track B 间切轨。
 - **Track A (`src/track_a/`)**：20–30Hz 实时像素闭环（静态 ROI + OpenCV 模板匹配 / YOLOv11n ONNX 优先 CUDA），支持声明式多规则策略（`--policy flows/track_a_policy.example.yaml`：优先级、前置存在/缺失条件、HSV 状态、边沿触发防死点、`tap`/`swipe`/`back`/`stop`）。
-- **Track B (`src/track_b/`) + Shell-Main (`src/shell/`)**：8×12 区块静默检测（自动屏蔽动画/轮播）→ `Intent -> L1 SQLite UTG / 局部 ROI OCR -> L1.5 本地 VLM -> L2 云端 VLM`，外挂纯 NumPy + SQLite 壳主在线校准层（`M_geo` 2×3 仿射校准 + `16×24 W_grid` 状态网格奖惩，`< 5ms` 附加延迟、版本/时间衰减、零梯度重训）。
+- **Track B (`src/track_b/`) + Shell-Main (`src/shell/`)**：8×12 区块静默检测（自动屏蔽动画/轮播）→ `Intent -> L1 SQLite UTG / 局部 ROI OCR -> L1.5 本地 VLM -> L2 云端 VLM`，外挂纯 NumPy + SQLite 壳主在线校准层（`M_geo` 2×3 仿射校准 + `16×24 W_grid` 状态网格奖惩，`< 5ms` 附加延迟、自动识别 `app_version` / `device_id` 实现版本与设备隔离、14 天半衰期衰减、零梯度重训）。
 - **护栏 (`src/guardrails/`)**：`FLAG_SECURE` 黑屏方差硬熔断、银行/支付红区与敏感动作人工确认、长度 8 环形日志 `A->B->A` 震荡与无响应拉黑。
 
 ## 快速开始（Windows PowerShell）
@@ -57,9 +57,11 @@ DSH proot 容器内无法直接访问 `/system/bin/app_process`，请使用本�
 
 ## `dsh-go` 集成与常用命令
 - **DSH Skill**：`dsh-skill/dt4v/SKILL.md`
-- **`dsh-go` 原生插件**：`dsh-go-plugin/`（详见 `dsh-go-plugin/README.md`）
-- **常用工具与测试**：
+- **`dsh-go` 原生插件**：`dsh-go-plugin/`（详见 `dsh-go-plugin/README.md`），支持预设流程与 Track A 策略分离选择、`运行 Track A 策略`、`Shell 状态` 查询及二次确认 `重置 Shell`。
+- **v2.0 Shell CLI 与常用工具**：
   ```powershell
+  .\.venv\Scripts\python.exe -m src.cli shell status
+  .\.venv\Scripts\python.exe -m src.cli shell reset --all
   .\.venv\Scripts\python.exe tools\crop_roi.py --live --out roi_template.png
   .\.venv\Scripts\python.exe bench\bench_latency.py
   .\.venv\Scripts\pytest.exe tests\ -v

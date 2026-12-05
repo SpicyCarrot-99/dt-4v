@@ -152,6 +152,30 @@ def _make_confirm_cb(confirm_sensitive: bool):
     return cli_confirm_callback
 
 
+def _resolve_stable_device_id(
+    proto: Any,
+    video: Any,
+    serial: Optional[str],
+    resolved_transport: str,
+) -> str:
+    getter = getattr(proto, "get_device_id", None)
+    if callable(getter):
+        try:
+            dev_id = getter()
+            if dev_id:
+                return str(dev_id)
+        except Exception:
+            pass
+    if serial:
+        if serial.startswith("127.0.0.1:"):
+            return "local-adb"
+        return str(serial)
+    vid_name = getattr(video, "_device_name", "")
+    if vid_name:
+        return str(vid_name)
+    return str(resolved_transport or "default")
+
+
 def cmd_run_flow(
     flow_path: str,
     db_path: str,
@@ -161,6 +185,7 @@ def cmd_run_flow(
     transport: str,
     allow_mock_vlm: bool = False,
     confirm_sensitive: bool = False,
+    no_shell: bool = False,
 ) -> int:
     from src.l0_bus.factory import create_l0_bus
     from src.track_b.l1_utg import SQLiteUTG
@@ -171,15 +196,34 @@ def cmd_run_flow(
     try:
         if mock:
             video, touch, proto = _make_mock_bus()
-            runner = TrackBRunner(video, touch, proto, utg, confirm_callback=cb, humanize=False, allow_mock_vlm=True)
+            runner = TrackBRunner(
+                video,
+                touch,
+                proto,
+                utg,
+                confirm_callback=cb,
+                humanize=False,
+                allow_mock_vlm=True,
+                enable_shell=not no_shell,
+            )
             runner.settle.settle_s = 0.0
             results = runner.run_flow(flow_path)
         else:
-            video, touch, proto, _ = create_l0_bus(transport=transport, serial=serial)
+            video, touch, proto, resolved = create_l0_bus(transport=transport, serial=serial)
             video.start()
             try:
+                device_id = _resolve_stable_device_id(proto, video, serial, resolved)
                 runner = TrackBRunner(
-                    video, touch, proto, utg, confirm_callback=cb, humanize=humanize, allow_mock_vlm=allow_mock_vlm
+                    video,
+                    touch,
+                    proto,
+                    utg,
+                    confirm_callback=cb,
+                    humanize=humanize,
+                    allow_mock_vlm=allow_mock_vlm,
+                    device_id=device_id,
+                    enable_shell=not no_shell,
+                    app_version_provider=getattr(proto, "get_app_version", None),
                 )
                 results = runner.run_flow(flow_path)
             finally:
@@ -189,7 +233,8 @@ def cmd_run_flow(
             pt_str = str(r.action_spec.point.to_grid1000()) if r.action_spec and r.action_spec.point else "-"
             print(
                 f"[Step {i}] success={r.success} layer={r.layer_used} pt={pt_str} "
-                f"latency={r.latency_ms:.1f}ms escalated={r.escalated} blocked={r.blocked_reason or 'none'}"
+                f"latency={r.latency_ms:.1f}ms escalated={r.escalated} blocked={r.blocked_reason or 'none'} "
+                f"shell={r.shell_overhead_ms:.2f}ms"
             )
         return 0
     finally:
@@ -206,6 +251,7 @@ def cmd_do(
     transport: str,
     allow_mock_vlm: bool = False,
     confirm_sensitive: bool = False,
+    no_shell: bool = False,
 ) -> int:
     from src.l0_bus.factory import create_l0_bus
     from src.track_b.l1_utg import SQLiteUTG
@@ -216,15 +262,34 @@ def cmd_do(
     try:
         if mock:
             video, touch, proto = _make_mock_bus()
-            runner = TrackBRunner(video, touch, proto, utg, confirm_callback=cb, humanize=False, allow_mock_vlm=True)
+            runner = TrackBRunner(
+                video,
+                touch,
+                proto,
+                utg,
+                confirm_callback=cb,
+                humanize=False,
+                allow_mock_vlm=True,
+                enable_shell=not no_shell,
+            )
             runner.settle.settle_s = 0.0
             results = runner.run_goal(goal, max_steps=max_steps)
         else:
-            video, touch, proto, _ = create_l0_bus(transport=transport, serial=serial)
+            video, touch, proto, resolved = create_l0_bus(transport=transport, serial=serial)
             video.start()
             try:
+                device_id = _resolve_stable_device_id(proto, video, serial, resolved)
                 runner = TrackBRunner(
-                    video, touch, proto, utg, confirm_callback=cb, humanize=humanize, allow_mock_vlm=allow_mock_vlm
+                    video,
+                    touch,
+                    proto,
+                    utg,
+                    confirm_callback=cb,
+                    humanize=humanize,
+                    allow_mock_vlm=allow_mock_vlm,
+                    device_id=device_id,
+                    enable_shell=not no_shell,
+                    app_version_provider=getattr(proto, "get_app_version", None),
                 )
                 results = runner.run_goal(goal, max_steps=max_steps)
             finally:
@@ -234,7 +299,8 @@ def cmd_do(
             pt_str = str(r.action_spec.point.to_grid1000()) if r.action_spec and r.action_spec.point else "-"
             print(
                 f"[Goal Step {i}] success={r.success} layer={r.layer_used} pt={pt_str} "
-                f"latency={r.latency_ms:.1f}ms blocked={r.blocked_reason or 'none'}"
+                f"latency={r.latency_ms:.1f}ms blocked={r.blocked_reason or 'none'} "
+                f"shell={r.shell_overhead_ms:.2f}ms"
             )
         return 0
     finally:
@@ -311,6 +377,7 @@ def cmd_auto(
     db_path: str,
     transport: str,
     policy_path: Optional[str] = None,
+    no_shell: bool = False,
 ) -> int:
     from src.common.coords import NormBox
     from src.common.types import TrackMode
@@ -326,7 +393,7 @@ def cmd_auto(
     try:
         if mock:
             video, touch, proto = _make_mock_bus()
-            eng = DT4VEngine(video, touch, proto, utg=utg, humanize=False)
+            eng = DT4VEngine(video, touch, proto, utg=utg, humanize=False, enable_shell=not no_shell)
             eng.track_b.settle.settle_s = 0.0
             mock_force = None
             if (policy is not None or detector is not None) and not flow_path:
@@ -342,10 +409,19 @@ def cmd_auto(
                 track_a_policy=policy,
             )
         else:
-            video, touch, proto, _ = create_l0_bus(transport=transport, serial=serial)
+            video, touch, proto, resolved = create_l0_bus(transport=transport, serial=serial)
             video.start()
             try:
-                eng = DT4VEngine(video, touch, proto, utg=utg)
+                device_id = _resolve_stable_device_id(proto, video, serial, resolved)
+                eng = DT4VEngine(
+                    video,
+                    touch,
+                    proto,
+                    utg=utg,
+                    device_id=device_id,
+                    enable_shell=not no_shell,
+                    app_version_provider=getattr(proto, "get_app_version", None),
+                )
                 res = eng.run_auto(
                     max_cycles=cycles,
                     track_a_detector=detector,
@@ -389,6 +465,114 @@ def cmd_snapshot(out_path: str, serial: Optional[str], transport: str, preview_b
         video.stop()
 
 
+def cmd_shell_status(package: Optional[str], db_path: str) -> int:
+    if not os.path.exists(db_path):
+        print(
+            json.dumps(
+                {
+                    "db_exists": False,
+                    "geo_count": 0,
+                    "grid_count": 0,
+                    "geo_records": [],
+                    "grid_records": [],
+                },
+                indent=2,
+            )
+        )
+        return 0
+    from src.shell.controller import ShellController
+
+    ctrl = ShellController(db_path=db_path)
+    try:
+        status = ctrl.inspect_status(package=package)
+        print(json.dumps(status, indent=2))
+        return 0
+    finally:
+        ctrl.close()
+
+
+def cmd_shell_calibrate(
+    package: str,
+    pred: list[float],
+    true: list[float],
+    grid1000: bool,
+    device_id: str,
+    tier: str,
+    orient: str,
+    app_version: str,
+    db_path: str,
+) -> int:
+    lo, hi = (0.0, 1000.0) if grid1000 else (0.0, 1.0)
+    coords = [("pred_x", pred[0]), ("pred_y", pred[1]), ("true_x", true[0]), ("true_y", true[1])]
+    for name, val in coords:
+        if val < lo or val > hi:
+            print(f"Error: {name}={val} out of range [{lo}, {hi}]", file=sys.stderr)
+            return 2
+
+    px, py = (pred[0] / 1000.0, pred[1] / 1000.0) if grid1000 else (pred[0], pred[1])
+    tx, ty = (true[0] / 1000.0, true[1] / 1000.0) if grid1000 else (true[0], true[1])
+
+    from src.common.coords import NormPoint
+    from src.shell.controller import ShellController
+
+    ctrl = ShellController(db_path=db_path)
+    try:
+        updated = ctrl.record_manual_correction(
+            pred_pt=NormPoint(px, py),
+            true_pt=NormPoint(tx, ty),
+            package=package,
+            orientation_bucket=orient,
+            device_id=device_id,
+            tier=tier,
+            app_version=app_version,
+        )
+        print(
+            json.dumps(
+                {
+                    "updated": bool(updated),
+                    "package": package,
+                    "device_id": device_id,
+                    "tier": tier,
+                    "orientation_bucket": orient,
+                    "pred": [px, py],
+                    "true": [tx, ty],
+                },
+                indent=2,
+            )
+        )
+        return 0
+    finally:
+        ctrl.close()
+
+
+def cmd_shell_reset(package: Optional[str], reset_all: bool, db_path: str) -> int:
+    if not package and not reset_all:
+        print("Error: specify --package PKG or --all", file=sys.stderr)
+        return 2
+    if not os.path.exists(db_path):
+        print(
+            json.dumps(
+                {
+                    "db_exists": False,
+                    "geo_calibrations": 0,
+                    "geo_samples": 0,
+                    "grid_weights": 0,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    from src.shell.controller import ShellController
+
+    ctrl = ShellController(db_path=db_path)
+    try:
+        deleted = ctrl.reset_memory(package=None if reset_all else package)
+        print(json.dumps({"db_exists": True, **deleted}, indent=2))
+        return 0
+    finally:
+        ctrl.close()
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     load_dotenv_file()
     parser = argparse.ArgumentParser(prog="dt4v", description="DT-4V Android Vision Control Engine CLI")
@@ -405,6 +589,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_flow.add_argument("--allow-mock-vlm", action="store_true", help="Allow mock VLM fallback on live device")
     p_flow.add_argument("--confirm-sensitive", action="store_true", help="Pre-confirm sensitive/red-zone actions")
     p_flow.add_argument("--no-humanize", action="store_true", help="Disable humanize jitter")
+    p_flow.add_argument("--no-shell", action="store_true", help="Disable Shell-Main adaptive calibration")
 
     p_do = sub.add_parser("do", help="Execute a natural language goal on the device")
     p_do.add_argument("goal", help="Natural language instruction")
@@ -416,6 +601,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_do.add_argument("--allow-mock-vlm", action="store_true", help="Allow mock VLM fallback on live device")
     p_do.add_argument("--confirm-sensitive", action="store_true", help="Pre-confirm sensitive/red-zone actions")
     p_do.add_argument("--no-humanize", action="store_true", help="Disable humanize jitter")
+    p_do.add_argument("--no-shell", action="store_true", help="Disable Shell-Main adaptive calibration")
 
     p_ta = sub.add_parser("track-a", help="Run Track A 20-30Hz real-time pixel loop")
     p_ta.add_argument("--policy", default=None, help="Track A declarative YAML policy path")
@@ -440,12 +626,36 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_auto.add_argument("--serial", default=None, help="ADB device serial")
     p_auto.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
     p_auto.add_argument("--mock", action="store_true", help="Run offline with synthetic mock L0 bus")
+    p_auto.add_argument("--no-shell", action="store_true", help="Disable Shell-Main adaptive calibration")
 
     p_snap = sub.add_parser("snapshot", help="Capture one live frame via scrcpy (zero screencap)")
     p_snap.add_argument("--out", default="snapshot.png", help="Output PNG path")
     p_snap.add_argument("--serial", default=None, help="ADB device serial")
     p_snap.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
     p_snap.add_argument("--preview-b64", action="store_true", help="Include <55KB JPEG data URI preview")
+
+    p_shell = sub.add_parser("shell", help="Inspect, calibrate, or reset Shell-Main memory")
+    shell_sub = p_shell.add_subparsers(dest="shell_cmd", required=True)
+
+    p_sh_status = shell_sub.add_parser("status", help="Inspect Shell-Main calibration status")
+    p_sh_status.add_argument("--package", "-p", "--pkg", dest="package", default=None, help="Filter by package name")
+    p_sh_status.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG/Shell DB path")
+
+    p_sh_cal = shell_sub.add_parser("calibrate", help="Record a manual geo calibration correction")
+    p_sh_cal.add_argument("--package", "-p", "--pkg", dest="package", required=True, help="Target package name")
+    p_sh_cal.add_argument("--pred", nargs=2, type=float, required=True, metavar=("X", "Y"), help="Predicted point")
+    p_sh_cal.add_argument("--true", nargs=2, type=float, required=True, metavar=("X", "Y"), help="True point")
+    p_sh_cal.add_argument("--grid1000", action="store_true", help="Interpret coordinates in [0, 1000]")
+    p_sh_cal.add_argument("--device", default="default", help="Stable device ID")
+    p_sh_cal.add_argument("--tier", choices=["l15", "l2"], default="l15", help="Layer tier")
+    p_sh_cal.add_argument("--orient", default="portrait_0.45", help="Orientation bucket")
+    p_sh_cal.add_argument("--app-version", default="", help="App version string")
+    p_sh_cal.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG/Shell DB path")
+
+    p_sh_reset = shell_sub.add_parser("reset", help="Reset Shell-Main memory")
+    p_sh_reset.add_argument("--package", "-p", "--pkg", dest="package", default=None, help="Package to reset")
+    p_sh_reset.add_argument("--all", dest="reset_all", action="store_true", help="Reset all packages")
+    p_sh_reset.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG/Shell DB path")
 
     args = parser.parse_args(argv)
     if args.cmd == "probe":
@@ -460,6 +670,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.transport,
             args.allow_mock_vlm,
             args.confirm_sensitive,
+            args.no_shell,
         )
     if args.cmd == "do":
         return cmd_do(
@@ -472,6 +683,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.transport,
             args.allow_mock_vlm,
             args.confirm_sensitive,
+            args.no_shell,
         )
     if args.cmd == "track-a":
         return cmd_track_a(
@@ -498,9 +710,27 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.db,
             args.transport,
             args.policy,
+            args.no_shell,
         )
     if args.cmd == "snapshot":
         return cmd_snapshot(args.out, args.serial, args.transport, args.preview_b64)
+    if args.cmd == "shell":
+        if args.shell_cmd == "status":
+            return cmd_shell_status(args.package, args.db)
+        if args.shell_cmd == "calibrate":
+            return cmd_shell_calibrate(
+                args.package,
+                args.pred,
+                args.true,
+                args.grid1000,
+                args.device,
+                args.tier,
+                args.orient,
+                args.app_version,
+                args.db,
+            )
+        if args.shell_cmd == "reset":
+            return cmd_shell_reset(args.package, args.reset_all, args.db)
     return 1
 
 

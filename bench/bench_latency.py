@@ -21,10 +21,13 @@ import numpy as np
 
 from src.common.coords import NormBox, NormPoint
 from src.common.imaging import compute_block_grid_similarity, compute_phash64, to_gray
+from src.common.types import ForegroundApp
 from src.l0_bus.interfaces import TouchBus, VideoSource
 from src.l0_bus.ring_buffer import LatestFrameRingBuffer
 from src.l0_bus.scrcpy_pipe import ScrcpyVideoPipe
 from src.l0_bus.touch_injector import ScrcpyTouchInjector
+from src.shell.controller import ShellController
+from src.track_a.policy import PixelCondition, TrackAPolicy, TrackARule
 from src.track_a.realtime_loop import OpenCVTemplateDetector, RealtimePixelLoop
 from src.track_b.l1_utg import SQLiteUTG
 
@@ -122,18 +125,60 @@ def main() -> None:
         print(f"{'L0 PyAV H.264 decode_packet':<36} | [SKIP] PyAV (av) not installed")
 
     # 6. Track B pHash + SQLite UTG lookup
-    tmp_db = os.path.join(tempfile.gettempdir(), "dt4v_bench_utg.db")
-    utg = SQLiteUTG(tmp_db)
-    h = compute_phash64(frame)
-    sid = utg.upsert_state("com.android.settings", ".Settings", h)
-    utg.upsert_edge(sid, "step1", "tap", NormPoint(0.5, 0.5))
-    _bench("Track B pHash64 + UTG lookup", lambda: utg.lookup_edge(utg.match_state("com.android.settings", ".Settings", compute_phash64(frame))[0], "step1"), iters=100)
-    utg.close()
-    if os.path.exists(tmp_db):
-        os.remove(tmp_db)
+    tmp_dir = tempfile.TemporaryDirectory()
+    utg = None
+    shell = None
+    try:
+        tmp_db = os.path.join(tmp_dir.name, "dt4v_bench_utg.db")
+        utg = SQLiteUTG(tmp_db)
+        h = compute_phash64(frame)
+        sid = utg.upsert_state("com.android.settings", ".Settings", h)
+        utg.upsert_edge(sid, "step1", "tap", NormPoint(0.5, 0.5))
+        _bench(
+            "Track B pHash64 + UTG lookup",
+            lambda: utg.lookup_edge(utg.match_state("com.android.settings", ".Settings", compute_phash64(frame))[0], "step1"),
+            iters=100,
+        )
+
+        # 7. Track A Policy Engine (P95 <= 45.0ms)
+        policy = TrackAPolicy(
+            [
+                TrackARule(
+                    id="bench_rule",
+                    priority=10,
+                    roi=NormBox(0.3, 0.3, 0.7, 0.7),
+                    match=PixelCondition(kind="template", template_detector=det),
+                    cooldown_s=0.0,
+                )
+            ]
+        )
+        _, policy_p95, _ = _bench(
+            "Track A Policy Engine evaluate",
+            lambda: policy.evaluate(frame, now=time.perf_counter()),
+            iters=150,
+        )
+
+        # 8. Shell-Main full cycle (1080x2400 + disk SQLite WAL, P95 < 5.0ms)
+        shell_db = os.path.join(tmp_dir.name, "dt4v_bench_shell.db")
+        shell = ShellController(db_path=shell_db)
+        fg = ForegroundApp(package="com.android.settings", activity=".Settings")
+
+        def _shell_cycle() -> None:
+            ctx = shell.prepare_step(frame, fg, device_id="bench-dev", app_version="1.0(1)")
+            shell.transform_tap(NormPoint(0.5, 0.5), "l15", ctx)
+
+        _, shell_p95, _ = _bench("Shell-Main full cycle (WAL)", _shell_cycle, iters=200)
+    finally:
+        if utg is not None:
+            utg.close()
+        if shell is not None:
+            shell.close()
+        tmp_dir.cleanup()
 
     print("-" * 78)
     print(f"Track A P95 = {track_a_p95:.3f}ms (target <= 45.0ms): {'PASS' if track_a_p95 <= 45.0 else 'FAIL'}")
+    print(f"Track A Policy P95 = {policy_p95:.3f}ms (target <= 45.0ms): {'PASS' if policy_p95 <= 45.0 else 'FAIL'}")
+    print(f"Shell-Main P95 = {shell_p95:.3f}ms (target < 5.0ms): {'PASS' if shell_p95 < 5.0 else 'FAIL'}")
 
 
 if __name__ == "__main__":
