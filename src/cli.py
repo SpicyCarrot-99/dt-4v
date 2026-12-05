@@ -473,8 +473,10 @@ def cmd_shell_status(package: Optional[str], db_path: str) -> int:
                     "db_exists": False,
                     "geo_count": 0,
                     "grid_count": 0,
+                    "route_count": 0,
                     "geo_records": [],
                     "grid_records": [],
+                    "route_records": [],
                 },
                 indent=2,
             )
@@ -557,6 +559,7 @@ def cmd_shell_reset(package: Optional[str], reset_all: bool, db_path: str) -> in
                     "geo_calibrations": 0,
                     "geo_samples": 0,
                     "grid_weights": 0,
+                    "route_stats": 0,
                 },
                 indent=2,
             )
@@ -568,6 +571,56 @@ def cmd_shell_reset(package: Optional[str], reset_all: bool, db_path: str) -> in
     try:
         deleted = ctrl.reset_memory(package=None if reset_all else package)
         print(json.dumps({"db_exists": True, **deleted}, indent=2))
+        return 0
+    finally:
+        ctrl.close()
+
+
+def cmd_shell_export(out_path: str, package: Optional[str], db_path: str) -> int:
+    if not os.path.exists(db_path):
+        print(f"Error: database not found: {db_path}", file=sys.stderr)
+        return 2
+    from src.shell.controller import ShellController
+
+    ctrl = ShellController(db_path=db_path)
+    try:
+        snap = ctrl.export_memory(package=package)
+    finally:
+        ctrl.close()
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(snap, f, indent=2, allow_nan=False)
+    print(
+        json.dumps(
+            {
+                "out": out_path,
+                "geo_calibrations": len(snap["geo_calibrations"]),
+                "geo_samples": len(snap["geo_samples"]),
+                "grid_weights": len(snap["grid_weights"]),
+                "route_stats": len(snap["route_stats"]),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_shell_import(in_path: str, db_path: str) -> int:
+    try:
+        with open(in_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as exc:
+        print(f"Error: cannot read snapshot: {exc}", file=sys.stderr)
+        return 2
+    from src.shell.controller import ShellController
+
+    ctrl = ShellController(db_path=db_path)
+    try:
+        try:
+            imported = ctrl.import_memory(data)
+        except ValueError as exc:
+            print(f"Error: invalid snapshot: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps({"imported": imported}, indent=2))
         return 0
     finally:
         ctrl.close()
@@ -657,6 +710,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_sh_reset.add_argument("--all", dest="reset_all", action="store_true", help="Reset all packages")
     p_sh_reset.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG/Shell DB path")
 
+    p_sh_exp = shell_sub.add_parser("export", help="Export Shell-Main memory snapshot to JSON")
+    p_sh_exp.add_argument("--out", required=True, help="Output JSON file")
+    p_sh_exp.add_argument("--package", "-p", "--pkg", dest="package", default=None, help="Filter by package")
+    p_sh_exp.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG/Shell DB path")
+
+    p_sh_imp = shell_sub.add_parser("import", help="Import Shell-Main memory snapshot from JSON")
+    p_sh_imp.add_argument("--in", dest="in_path", required=True, help="Input JSON file")
+    p_sh_imp.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG/Shell DB path")
+
     args = parser.parse_args(argv)
     if args.cmd == "probe":
         return cmd_probe()
@@ -731,6 +793,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
         if args.shell_cmd == "reset":
             return cmd_shell_reset(args.package, args.reset_all, args.db)
+        if args.shell_cmd == "export":
+            return cmd_shell_export(args.out, args.package, args.db)
+        if args.shell_cmd == "import":
+            return cmd_shell_import(args.in_path, args.db)
     return 1
 
 

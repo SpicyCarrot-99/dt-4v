@@ -33,6 +33,9 @@ description: 通过 DT-4V（双轨四层超低延迟 Android 视觉操控引擎�
   python3 -m src.cli auto --flow flows/demo_settings.yaml
   python3 -m src.cli shell status
   python3 -m src.cli shell reset --all
+  python3 -m src.cli shell export --out shell_memory.json
+  python3 -m src.cli shell import --in shell_memory.json
+  python3 tools/crop_roi.py --live --detect-hsv --export-policy flows/my_policy.yaml
   python3 bench/bench_latency.py
   pytest tests/ -v
   ```
@@ -46,3 +49,4 @@ description: 通过 DT-4V（双轨四层超低延迟 Android 视觉操控引擎�
 2. **VLM 配置**：实机未配置 `.env` 中的 `DT4V_L15_*` 或 `DT4V_L2_*` 时，引擎会安全拦截而非盲点 `(500, 500)`。
 3. **小米 / HyperOS 设备**：无论 ADB 还是 Shizuku，均需在开发者选项开启「USB 调试（安全设置）」。
 4. **Shell-Main 在线校准（`src/shell/`）**：Track B 自动启用 `M_geo` 仿射校准与 `16×24 W_grid` 网格避坑（随 `dt4v_utg.db` 持久化，自动识别 `app_version` 与 `device_id` 实现版本/设备隔离与 14 天半衰期衰减；可通过 `python3 -m src.cli shell status` / `shell reset --all` 查看或重置）。
+5. **v2.1 在线路由**：Shell-Main 的 P_route 会按 package/activity 学习 L1.5 成功率并自动跳过长期失败层（每 8 次探测一次）；L1 UTG 边连续失败 3 次自动降级，成功后恢复。

@@ -31,6 +31,8 @@ class ShellMemoryStore:
         self._geo_cache: "OrderedDict[Tuple[str, str, str], Tuple[np.ndarray, str, int, float]]" = OrderedDict()
         self._grid_cache: "OrderedDict[Tuple[str, str, str], Tuple[np.ndarray, str, int, float]]" = OrderedDict()
         self._page_skeletons: Dict[Tuple[str, str], Dict[str, Tuple[str, float]]] = {}
+        # (package, activity, tier) -> (alpha_succ, beta_fail, app_version, probe_counter, updated_at)
+        self._route_cache: "OrderedDict[Tuple[str, str, str], Tuple[float, float, str, int, float]]" = OrderedDict()
 
         self._configure_wal_if_file_backed()
         self._init_schema()
@@ -103,6 +105,21 @@ class ShellMemoryStore:
             """
             CREATE INDEX IF NOT EXISTS idx_shell_grid_page_time
             ON shell_grid_weights (package, activity, updated_at)
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS shell_route_stats (
+                package TEXT NOT NULL,
+                activity TEXT NOT NULL,
+                tier TEXT NOT NULL,
+                app_version TEXT NOT NULL DEFAULT '',
+                alpha_succ REAL NOT NULL DEFAULT 1.0,
+                beta_fail REAL NOT NULL DEFAULT 1.0,
+                probe_counter INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (package, activity, tier)
+            )
             """
         )
         self.conn.commit()
@@ -415,10 +432,13 @@ class ShellMemoryStore:
             samples_deleted = cur.rowcount
             cur.execute("DELETE FROM shell_grid_weights")
             grid_deleted = cur.rowcount
+            cur.execute("DELETE FROM shell_route_stats")
+            route_deleted = cur.rowcount
             self.conn.commit()
             self._geo_cache.clear()
             self._grid_cache.clear()
             self._page_skeletons.clear()
+            self._route_cache.clear()
         else:
             cur.execute("DELETE FROM shell_geo_calibrations WHERE package=?", (package,))
             geo_deleted = cur.rowcount
@@ -426,7 +446,11 @@ class ShellMemoryStore:
             samples_deleted = cur.rowcount
             cur.execute("DELETE FROM shell_grid_weights WHERE package=?", (package,))
             grid_deleted = cur.rowcount
+            cur.execute("DELETE FROM shell_route_stats WHERE package=?", (package,))
+            route_deleted = cur.rowcount
             self.conn.commit()
+            for k in [k for k in self._route_cache if k[0] == package]:
+                self._route_cache.pop(k, None)
             for k in [k for k in self._geo_cache if k[1] == package]:
                 self._geo_cache.pop(k, None)
             for k in [k for k in self._grid_cache if k[0] == package]:
@@ -438,6 +462,258 @@ class ShellMemoryStore:
             "geo_calibrations": max(0, int(geo_deleted)),
             "geo_samples": max(0, int(samples_deleted)),
             "grid_weights": max(0, int(grid_deleted)),
+            "route_stats": max(0, int(route_deleted)),
+        }
+
+    # ------------------------------------------------------------------ route stats
+    def _put_route_cache(self, key: Tuple[str, str, str], val: Tuple[float, float, str, int, float]) -> None:
+        self._route_cache[key] = val
+        self._route_cache.move_to_end(key)
+        while len(self._route_cache) > self.max_cache:
+            self._route_cache.popitem(last=False)
+
+    def get_route_record(
+        self, package: str, activity: str, tier: str
+    ) -> Optional[Tuple[float, float, str, int, float]]:
+        """Return (alpha_succ, beta_fail, app_version, probe_counter, updated_at) or None."""
+        key = (package, activity, tier)
+        if key in self._route_cache:
+            self._route_cache.move_to_end(key)
+            return self._route_cache[key]
+        row = self.conn.execute(
+            """
+            SELECT alpha_succ, beta_fail, app_version, probe_counter, updated_at
+            FROM shell_route_stats WHERE package=? AND activity=? AND tier=?
+            """,
+            key,
+        ).fetchone()
+        if row is None:
+            return None
+        rec = (float(row[0]), float(row[1]), str(row[2] or ""), int(row[3]), float(row[4]))
+        self._put_route_cache(key, rec)
+        return rec
+
+    def upsert_route_record(
+        self,
+        package: str,
+        activity: str,
+        tier: str,
+        app_version: str,
+        alpha: float,
+        beta: float,
+        probe_counter: int,
+        now: float,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO shell_route_stats
+            (package, activity, tier, app_version, alpha_succ, beta_fail, probe_counter, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(package, activity, tier) DO UPDATE SET
+                app_version=excluded.app_version,
+                alpha_succ=excluded.alpha_succ,
+                beta_fail=excluded.beta_fail,
+                probe_counter=excluded.probe_counter,
+                updated_at=excluded.updated_at
+            """,
+            (package, activity, tier, app_version, float(alpha), float(beta), int(probe_counter), float(now)),
+        )
+        self.conn.commit()
+        self._put_route_cache(
+            (package, activity, tier), (float(alpha), float(beta), app_version, int(probe_counter), float(now))
+        )
+
+    def update_route_probe_counter(self, package: str, activity: str, tier: str, probe_counter: int) -> None:
+        """Update ONLY probe_counter; updated_at is intentionally left untouched."""
+        self.conn.execute(
+            "UPDATE shell_route_stats SET probe_counter=? WHERE package=? AND activity=? AND tier=?",
+            (int(probe_counter), package, activity, tier),
+        )
+        self.conn.commit()
+        key = (package, activity, tier)
+        cached = self._route_cache.get(key)
+        if cached is not None:
+            self._route_cache[key] = (cached[0], cached[1], cached[2], int(probe_counter), cached[4])
+
+    def list_route_summary(self, package: Optional[str] = None) -> List[Dict[str, Any]]:
+        sql = (
+            "SELECT package, activity, tier, app_version, alpha_succ, beta_fail, probe_counter, updated_at "
+            "FROM shell_route_stats"
+        )
+        if package is None:
+            rows = self.conn.execute(sql + " ORDER BY updated_at DESC").fetchall()
+        else:
+            rows = self.conn.execute(sql + " WHERE package=? ORDER BY updated_at DESC", (package,)).fetchall()
+        return [
+            {
+                "package": str(r[0]),
+                "activity": str(r[1]),
+                "tier": str(r[2]),
+                "app_version": str(r[3] or ""),
+                "alpha_succ": float(r[4]),
+                "beta_fail": float(r[5]),
+                "probe_counter": int(r[6]),
+                "updated_at": float(r[7]),
+            }
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------ snapshot IO
+    def export_snapshot(self, package: Optional[str] = None) -> Dict[str, Any]:
+        where = "" if package is None else " WHERE package=?"
+        args: Tuple[Any, ...] = () if package is None else (package,)
+        q = self.conn.execute
+
+        geo = [
+            {
+                "device_id": str(r[0]),
+                "package": str(r[1]),
+                "orientation_bucket": str(r[2]),
+                "app_version": str(r[3] or ""),
+                "matrix": [float(v) for v in np.frombuffer(r[4], dtype=np.float64).tolist()],
+                "sample_count": int(r[5]),
+                "updated_at": float(r[6]),
+            }
+            for r in q(
+                "SELECT device_id, package, orientation_bucket, app_version, matrix_blob, sample_count, updated_at "
+                "FROM shell_geo_calibrations" + where + " ORDER BY device_id, package, orientation_bucket",
+                args,
+            ).fetchall()
+        ]
+        samples = [
+            {
+                "device_id": str(r[0]),
+                "package": str(r[1]),
+                "orientation_bucket": str(r[2]),
+                "app_version": str(r[3] or ""),
+                "pred_x": float(r[4]),
+                "pred_y": float(r[5]),
+                "true_x": float(r[6]),
+                "true_y": float(r[7]),
+                "weight": float(r[8]),
+                "created_at": float(r[9]),
+            }
+            for r in q(
+                "SELECT device_id, package, orientation_bucket, app_version, pred_x, pred_y, true_x, true_y, "
+                "weight, created_at FROM shell_geo_samples" + where + " ORDER BY id ASC",
+                args,
+            ).fetchall()
+        ]
+        grids = [
+            {
+                "package": str(r[0]),
+                "activity": str(r[1]),
+                "skeleton_hash": str(r[2]),
+                "app_version": str(r[3] or ""),
+                "weights": [float(v) for v in np.frombuffer(r[4], dtype=np.float32).tolist()],
+                "update_count": int(r[5]),
+                "updated_at": float(r[6]),
+            }
+            for r in q(
+                "SELECT package, activity, skeleton_hash, app_version, weights_blob, update_count, updated_at "
+                "FROM shell_grid_weights" + where + " ORDER BY package, activity, skeleton_hash",
+                args,
+            ).fetchall()
+        ]
+        routes = self.list_route_summary(package)
+        routes.reverse()
+        return {
+            "schema_version": 1,
+            "geo_calibrations": geo,
+            "geo_samples": samples,
+            "grid_weights": grids,
+            "route_stats": routes,
+        }
+
+    def import_snapshot(self, sanitized: Dict[str, Any]) -> Dict[str, int]:
+        """Import an already validated/sanitized snapshot in ONE transaction."""
+        geo = list(sanitized.get("geo_calibrations", []))
+        samples = list(sanitized.get("geo_samples", []))
+        grids = list(sanitized.get("grid_weights", []))
+        routes = list(sanitized.get("route_stats", []))
+        cur = self.conn.cursor()
+        try:
+            geo_keys = {(g["device_id"], g["package"], g["orientation_bucket"]) for g in geo}
+            geo_keys |= {(s["device_id"], s["package"], s["orientation_bucket"]) for s in samples}
+            for k in geo_keys:
+                cur.execute(
+                    "DELETE FROM shell_geo_samples WHERE device_id=? AND package=? AND orientation_bucket=?", k
+                )
+            for g in geo:
+                mat = np.asarray(g["matrix"], dtype=np.float64).reshape((2, 3))
+                cur.execute(
+                    """
+                    INSERT INTO shell_geo_calibrations
+                    (device_id, package, orientation_bucket, app_version, matrix_blob, sample_count, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(device_id, package, orientation_bucket) DO UPDATE SET
+                        app_version=excluded.app_version, matrix_blob=excluded.matrix_blob,
+                        sample_count=excluded.sample_count, updated_at=excluded.updated_at
+                    """,
+                    (
+                        g["device_id"], g["package"], g["orientation_bucket"], g.get("app_version", ""),
+                        mat.tobytes(), int(g["sample_count"]), float(g["updated_at"]),
+                    ),
+                )
+            for s in samples:
+                cur.execute(
+                    """
+                    INSERT INTO shell_geo_samples
+                    (device_id, package, orientation_bucket, app_version, pred_x, pred_y, true_x, true_y, weight, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        s["device_id"], s["package"], s["orientation_bucket"], s.get("app_version", ""),
+                        float(s["pred_x"]), float(s["pred_y"]), float(s["true_x"]), float(s["true_y"]),
+                        float(s["weight"]), float(s["created_at"]),
+                    ),
+                )
+            for w in grids:
+                arr = np.asarray(w["weights"], dtype=np.float32)
+                cur.execute(
+                    """
+                    INSERT INTO shell_grid_weights
+                    (package, activity, skeleton_hash, app_version, weights_blob, update_count, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(package, activity, skeleton_hash) DO UPDATE SET
+                        app_version=excluded.app_version, weights_blob=excluded.weights_blob,
+                        update_count=excluded.update_count, updated_at=excluded.updated_at
+                    """,
+                    (
+                        w["package"], w["activity"], w["skeleton_hash"], w.get("app_version", ""),
+                        arr.tobytes(), int(w["update_count"]), float(w["updated_at"]),
+                    ),
+                )
+            for r in routes:
+                cur.execute(
+                    """
+                    INSERT INTO shell_route_stats
+                    (package, activity, tier, app_version, alpha_succ, beta_fail, probe_counter, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(package, activity, tier) DO UPDATE SET
+                        app_version=excluded.app_version, alpha_succ=excluded.alpha_succ,
+                        beta_fail=excluded.beta_fail, probe_counter=excluded.probe_counter,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        r["package"], r["activity"], r["tier"], r.get("app_version", ""),
+                        float(r["alpha_succ"]), float(r["beta_fail"]), int(r["probe_counter"]), float(r["updated_at"]),
+                    ),
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        finally:
+            self._geo_cache.clear()
+            self._grid_cache.clear()
+            self._page_skeletons.clear()
+            self._route_cache.clear()
+        return {
+            "geo_calibrations": len(geo),
+            "geo_samples": len(samples),
+            "grid_weights": len(grids),
+            "route_stats": len(routes),
         }
 
     def close(self) -> None:

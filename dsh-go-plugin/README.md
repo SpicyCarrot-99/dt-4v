@@ -2,6 +2,12 @@
 
 在 **dsh-go** 手机 App 内通过原生面板与胶囊直接驱动 **DT-4V**（探测设备、运行 YAML 流程、Track A 策略、Shell 校准状态/重置、抓帧自检、延迟压测）。
 
+## v2.1 引擎能力（面板背后）
+- **`P_route` 在线分层路由**：Shell-Main 按 package/activity/tier 学习 L1.5 成功率，长期失败则跳过 L1.5 直达 L2（每 8 次探测一次），14 天衰减、`app_version` 变更重置；`Shell 状态` 会显示 `route_count`。
+- **UTG 连续失败自动降级**：L1 边连续失败 3 次后不再命中，成功或重新写入后恢复。
+- **记忆迁移**：CLI `shell export --out FILE` / `shell import --in FILE`。
+- **策略生成**：`tools/crop_roi.py --detect-hsv --export-policy out.yaml` 生成可在「Track A 策略」下拉中选用的 YAML。
+
 ## 面板功能
 - **主面板**：设备探测（`probe`）、自然语言指令（`do`）、预设流程选择（自动过滤 Track A 策略 YAML）与执行（`run-flow`）、任务停止。
 - **高级设置与工具**：

@@ -166,6 +166,7 @@ def main() -> None:
         def _shell_cycle() -> None:
             ctx = shell.prepare_step(frame, fg, device_id="bench-dev", app_version="1.0(1)")
             shell.transform_tap(NormPoint(0.5, 0.5), "l15", ctx)
+            shell.should_skip_l15(ctx)
 
         _, shell_p95, _ = _bench("Shell-Main full cycle (WAL)", _shell_cycle, iters=200)
     finally:

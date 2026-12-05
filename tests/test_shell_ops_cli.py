@@ -88,8 +88,10 @@ def test_cli_shell_status_missing_db_does_not_create_file(tmp_path, capsys) -> N
         "db_exists": False,
         "geo_count": 0,
         "grid_count": 0,
+        "route_count": 0,
         "geo_records": [],
         "grid_records": [],
+        "route_records": [],
     }
 
 

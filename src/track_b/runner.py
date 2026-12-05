@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -97,6 +97,12 @@ class TrackBRunner:
         elif spec.action == ActionType.INPUT:
             self.touch.inject_text(spec.text)
 
+    def _l2_ready(self) -> bool:
+        return bool(
+            self.vlm.is_l2_configured
+            or (self.allow_mock_vlm and getattr(self.vlm, "l2_backend", None) is not None)
+        )
+
     def _select_action(
         self,
         frame: np.ndarray,
@@ -110,7 +116,9 @@ class TrackBRunner:
         explicit_text: str,
         force_tier: Optional[str],
         extra_blacklisted: Optional[Sequence[NormPoint]] = None,
+        shell_ctx: Optional[Any] = None,
     ) -> Tuple[ActionSpec, str]:
+        self._last_skip_l15 = False
         blacklisted = self.anti_osc.get_blacklisted_norm_points(before_phash)
         if extra_blacklisted:
             blacklisted = list(blacklisted) + list(extra_blacklisted)
@@ -159,6 +167,7 @@ class TrackBRunner:
                                 conf=edge.confidence,
                                 source_layer="l1_utg",
                                 roi=edge.anchor_roi,
+                                meta={"utg_state_id": state_id},
                             ),
                             "l1_utg",
                         )
@@ -179,8 +188,17 @@ class TrackBRunner:
                     "l1_roi_anchor",
                 )
 
+        # P_route: online tier routing may skip L1.5 straight to L2
+        skip_l15 = False
+        if force_tier is None and self._l2_ready() and self.shell is not None and shell_ctx is not None:
+            skip_fn = getattr(self.shell, "should_skip_l15", None)
+            if callable(skip_fn):
+                skip_l15 = bool(skip_fn(shell_ctx))
+        self._last_skip_l15 = skip_l15
+
         # Layer 1.5: Local VLM
-        if force_tier in (None, "l15") and (self.allow_mock_vlm or self.vlm.is_l15_configured):
+        if not skip_l15 and force_tier in (None, "l15") and (self.allow_mock_vlm or self.vlm.is_l15_configured):
+            rec_fn = getattr(self.shell, "record_tier_outcome", None) if self.shell is not None else None
             try:
                 cand = self.vlm.ground(prompt, frame, tier="l15", blacklisted_points=blacklisted)
                 if cand.point is None or not self.anti_osc.is_blacklisted(before_phash, cand.point):
@@ -189,6 +207,9 @@ class TrackBRunner:
             except Exception as exc:
                 if force_tier == "l15" or (not self.allow_mock_vlm and not self.vlm.is_l2_configured):
                     raise RuntimeError(f"L1.5 VLM error: {exc}") from exc
+            # L1.5 fell back to L2 (low conf / blacklisted / exception): learn it
+            if force_tier is None and shell_ctx is not None and callable(rec_fn):
+                rec_fn("l15", False, shell_ctx)
 
         # Layer 2: Cloud VLM Fallback
         if not self.allow_mock_vlm and not self.vlm.is_l2_configured:
@@ -250,7 +271,9 @@ class TrackBRunner:
                     explicit_text=explicit_text,
                     force_tier=tier_override,
                     extra_blacklisted=shell_ctx.avoid_points if shell_ctx is not None else None,
+                    shell_ctx=shell_ctx,
                 )
+                skip_l15_used = bool(getattr(self, "_last_skip_l15", False))
             except Exception as exc:
                 return ExecutionStepResult(
                     success=False,
@@ -323,6 +346,20 @@ class TrackBRunner:
                         "grid_adjusted": tap_tr.grid_adjusted if tap_tr is not None else False,
                     }
 
+            # UTG consecutive-failure demotion bookkeeping
+            utg_sid = spec.meta.get("utg_state_id") if spec.meta else None
+            if layer_used == "l1_utg" and utg_sid is not None:
+                if state_changed:
+                    self.utg.record_edge_success(int(utg_sid), intent_key)
+                else:
+                    self.utg.record_edge_failure(int(utg_sid), intent_key)
+
+            # P_route online tier outcome learning
+            if layer_used in ("l15", "l2") and self.shell is not None and shell_ctx is not None:
+                tier_rec = getattr(self.shell, "record_tier_outcome", None)
+                if callable(tier_rec):
+                    total_shell_ms += float(tier_rec(layer_used, state_changed, shell_ctx) or 0.0)
+
             # Write back new UTG state & edge on verified success
             if state_changed and layer_used in ("l1_roi_anchor", "l15", "l2") and spec.point is not None:
                 src_id = self.utg.upsert_state(fg.package, fg.activity, before_phash)
@@ -355,7 +392,12 @@ class TrackBRunner:
             frame = after_frame
             fg = after_fg
             before_phash = after_phash
-            tier_override = "l2" if layer_used in ("l15", "l2") else "l15"
+            if layer_used in ("l15", "l2"):
+                tier_override = "l2"
+            elif force_tier is None and self._l2_ready() and skip_l15_used:
+                tier_override = "l2"
+            else:
+                tier_override = "l15"
 
         return ExecutionStepResult(success=False, latency_ms=(time.perf_counter() - t0) * 1000.0)
 

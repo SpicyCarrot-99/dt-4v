@@ -153,6 +153,7 @@ class SQLiteUTG:
                 dst_state_id=COALESCE(excluded.dst_state_id, edges.dst_state_id),
                 confidence=excluded.confidence,
                 hit_count=edges.hit_count + 1,
+                fail_count=0,
                 updated_at=excluded.updated_at
             """,
             (src_state_id, intent_key, action, nx, ny, roi_str, anchor_text, dst_state_id, confidence, time.time()),
@@ -160,7 +161,26 @@ class SQLiteUTG:
         self.conn.commit()
         return int(cur.lastrowid)
 
-    def lookup_edge(self, src_state_id: int, intent_key: str) -> Optional[UTGEdge]:
+    def record_edge_success(self, src_state_id: int, intent_key: str) -> None:
+        cur = self.conn.cursor()
+        cur.execute(
+            "UPDATE edges SET fail_count=0, hit_count=hit_count+1, updated_at=? WHERE src_state_id=? AND intent_key=?",
+            (time.time(), src_state_id, intent_key),
+        )
+        self.conn.commit()
+
+    def record_edge_failure(self, src_state_id: int, intent_key: str) -> None:
+        cur = self.conn.cursor()
+        cur.execute(
+            "UPDATE edges SET fail_count=fail_count+1, confidence=MAX(0.1, confidence*0.7), updated_at=? "
+            "WHERE src_state_id=? AND intent_key=?",
+            (time.time(), src_state_id, intent_key),
+        )
+        self.conn.commit()
+
+    def lookup_edge(
+        self, src_state_id: int, intent_key: str, skip_demoted: bool = True
+    ) -> Optional[UTGEdge]:
         cur = self.conn.cursor()
         cur.execute(
             "SELECT * FROM edges WHERE src_state_id=? AND intent_key=?",
@@ -168,6 +188,8 @@ class SQLiteUTG:
         )
         row = cur.fetchone()
         if not row:
+            return None
+        if skip_demoted and int(row["fail_count"]) >= 3:
             return None
         pt = NormPoint(row["norm_x"], row["norm_y"]) if row["norm_x"] is not None else None
         roi = None
