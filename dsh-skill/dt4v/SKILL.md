@@ -5,42 +5,38 @@ description: 通过 DT-4V（双轨四层超低延迟 Android 视觉操控引擎�
 
 # DT-4V 手机视觉操控技能
 
-本机项目目录：`E:\gemini\工作与学习\dt-4v`  
-Python 解释器：`E:\gemini\工作与学习\dt-4v\.venv\Scripts\python.exe`
+- **项目目录**：优先在当前仓库根目录（如 Windows 下项目目录、DSH 容器 `/root/workspace/dt-4v` 或 Termux `~/dt-4v`）执行。
+- **Python 解释器**：若存在 `.venv`，优先使用 `.venv/Scripts/python.exe`（Windows）或 `.venv/bin/python`（Linux/Android）；否则使用 `python3` / `python`。
 
-## 1. 常用命令（在 `E:\gemini\工作与学习\dt-4v` 下执行）
-- **探测设备 / scrcpy / Shizuku / VLM 状态**：
-  ```powershell
-  .\.venv\Scripts\python.exe -m src.cli probe
+## 1. 常用命令
+- **探测设备 / scrcpy / Shizuku / 缺失依赖诊断**：
+  ```bash
+  python3 -m src.cli probe
   ```
 - **执行自然语言指令**：
-  ```powershell
-  .\.venv\Scripts\python.exe -m src.cli do "打开显示与亮度"
+  ```bash
+  python3 -m src.cli do "打开显示与亮度"
   ```
 - **运行 YAML 流程（先 `--mock` 演练，再连真机）**：
-  ```powershell
-  .\.venv\Scripts\python.exe -m src.cli run-flow flows\demo_settings.yaml --mock
-  .\.venv\Scripts\python.exe -m src.cli run-flow flows\demo_settings.yaml
+  ```bash
+  python3 -m src.cli run-flow flows/demo_settings.yaml --mock
+  python3 -m src.cli run-flow flows/demo_settings.yaml
   ```
 - **抓取一帧实时手机画面（零 screencap）**：
-  ```powershell
-  .\.venv\Scripts\python.exe -m src.cli snapshot --out snapshot.png
+  ```bash
+  python3 -m src.cli snapshot --out snapshot.png
   ```
 - **启动 Track A 实时像素闭环 / 双轨自动切轨 / 压测 / 单测**：
-  ```powershell
-  .\.venv\Scripts\python.exe -m src.cli track-a --template roi_template.png --hz 25
-  .\.venv\Scripts\python.exe -m src.cli auto --flow flows\demo_settings.yaml
-  .\.venv\Scripts\python.exe bench\bench_latency.py
-  .\.venv\Scripts\pytest.exe tests\ -v
+  ```bash
+  python3 -m src.cli track-a --template roi_template.png --hz 25
+  python3 -m src.cli auto --flow flows/demo_settings.yaml
+  python3 bench/bench_latency.py
+  pytest tests/ -v
   ```
 
 ## 2. 手机端脱机模式（Shizuku，无需电脑）
-- 在 Shizuku App 导出 `rish` 与 `rish_shizuku.dex` 到手机 `$PREFIX/bin/` 或 `~/.dsh/bin/`，并设置 `DT4V_SCRCPY_SERVER`。
-- 使用 `--transport shizuku`（或 `--transport auto` 自动识别）即可本机直连 `AF_UNIX` 抽象套接字控制本机：
-  ```bash
-  python -m src.cli probe
-  python -m src.cli run-flow flows/demo_settings.yaml --transport shizuku
-  ```
+- 在 Shizuku App 导出 `rish` 与 `rish_shizuku.dex` 到 `~/.dsh/bin/`（或 `$PREFIX/bin/`），并设置 `DT4V_SCRCPY_SERVER`。
+- 使用 `--transport shizuku`（或 `--transport auto` 自动识别）即可本机直连 `AF_UNIX` 抽象套接字控制本机。
 
 ## 3. 安全与使用规矩
 1. **红区与隐私保护**：严禁在微信聊天页、银行/支付 App 中未经用户确认注入点击；操作前先通过 `Intent` 切到目标页面或向用户确认。

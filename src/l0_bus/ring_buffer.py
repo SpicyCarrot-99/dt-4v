@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Optional
-import numpy as np
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    import numpy as np
 
 from src.common.types import FramePacket
 
@@ -20,7 +22,7 @@ class LatestFrameRingBuffer:
         self._dropped_count: int = 0
         self._unread: bool = False
 
-    def push(self, frame: np.ndarray, timestamp: Optional[float] = None, source: str = "scrcpy") -> int:
+    def push(self, frame: "np.ndarray", timestamp: Optional[float] = None, source: str = "scrcpy") -> int:
         ts = time.perf_counter() if timestamp is None else float(timestamp)
         with self._cond:
             self._seq += 1

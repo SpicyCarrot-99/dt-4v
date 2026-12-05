@@ -12,14 +12,15 @@ import struct
 import subprocess
 import sys
 import threading
-from typing import Deque, List, Optional, Tuple
+from typing import TYPE_CHECKING, Deque, List, Optional, Tuple
 
 try:
     import av  # type: ignore
 except ImportError:
     av = None  # type: ignore
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from src.common.types import EnvProbeReport, FramePacket
 from src.l0_bus.interfaces import VideoSource

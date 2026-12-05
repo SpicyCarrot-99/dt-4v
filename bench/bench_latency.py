@@ -11,7 +11,11 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from typing import Callable, List, Tuple
 
-import av
+try:
+    import av  # type: ignore
+except ImportError:
+    av = None  # type: ignore
+
 import cv2
 import numpy as np
 
@@ -104,15 +108,18 @@ def main() -> None:
     _bench("Track B 8x12 Block Grid Diff", lambda: compute_block_grid_similarity(gray1, gray2), iters=200)
 
     # 5. PyAV H.264 single-frame encode + ScrcpyVideoPipe.decode_h264_packet
-    enc = av.CodecContext.create("libx264", "w")
-    enc.width, enc.height = 640, 1280
-    enc.pix_fmt = "yuv420p"
-    enc.options = {"preset": "ultrafast", "tune": "zerolatency"}
-    av_frm = av.VideoFrame.from_ndarray(cv2.resize(frame, (640, 1280)), format="bgr24")
-    h264_pkts = [bytes(p) for p in enc.encode(av_frm)] + [bytes(p) for p in enc.encode(None)]
-    h264_annexb = b"".join(h264_pkts)
-    dec_pipe = ScrcpyVideoPipe(adb_path="", server_path="")
-    _bench("L0 PyAV H.264 decode_packet", lambda: dec_pipe.decode_h264_packet(h264_annexb), iters=60)
+    if av is not None:
+        enc = av.CodecContext.create("libx264", "w")
+        enc.width, enc.height = 640, 1280
+        enc.pix_fmt = "yuv420p"
+        enc.options = {"preset": "ultrafast", "tune": "zerolatency"}
+        av_frm = av.VideoFrame.from_ndarray(cv2.resize(frame, (640, 1280)), format="bgr24")
+        h264_pkts = [bytes(p) for p in enc.encode(av_frm)] + [bytes(p) for p in enc.encode(None)]
+        h264_annexb = b"".join(h264_pkts)
+        dec_pipe = ScrcpyVideoPipe(adb_path="", server_path="")
+        _bench("L0 PyAV H.264 decode_packet", lambda: dec_pipe.decode_h264_packet(h264_annexb), iters=60)
+    else:
+        print(f"{'L0 PyAV H.264 decode_packet':<36} | [SKIP] PyAV (av) not installed")
 
     # 6. Track B pHash + SQLite UTG lookup
     tmp_db = os.path.join(tempfile.gettempdir(), "dt4v_bench_utg.db")

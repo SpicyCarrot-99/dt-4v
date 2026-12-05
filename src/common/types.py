@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, Optional
-import numpy as np
+from typing import TYPE_CHECKING, Any, Dict, Optional
+
+if TYPE_CHECKING:
+    import numpy as np
 
 from .coords import NormBox, NormPoint
 
@@ -26,7 +28,7 @@ class ActionType(str, Enum):
 @dataclass
 class FramePacket:
     """Latest-frame-wins container. Upper layers use normalized coords only."""
-    frame: np.ndarray
+    frame: "np.ndarray"
     timestamp: float
     seq: int
     source: str = "scrcpy"

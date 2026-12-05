@@ -87,3 +87,32 @@ def test_dsh_go_plugin_has_no_hardcoded_local_paths() -> None:
         js = f.read()
     assert "工作与学习" not in js
     assert "E:\\\\" not in js
+    with open("dsh-skill/dt4v/SKILL.md", "r", encoding="utf-8") as f:
+        sk = f.read()
+    assert "工作与学习" not in sk
+
+
+def test_runner_handles_vlm_exception_gracefully_and_input_action(tmp_path) -> None:
+    from src.track_b.vlm_escalator import MockVLMBackend, VLMEscalator
+
+    db_path = str(tmp_path / "utg_err.db")
+    utg = SQLiteUTG(db_path)
+    try:
+        video = _StatefulMockVideo()
+        touch = _StatefulMockTouch(video)
+        proto = _MockProto()
+        bad_vlm = VLMEscalator(
+            l15_backend=MockVLMBackend(handler=lambda *a: "not-json"),
+            l2_backend=MockVLMBackend(handler=lambda *a: "still-not-json"),
+        )
+        runner = TrackBRunner(video, touch, proto, utg, vlm=bad_vlm, humanize=False, allow_mock_vlm=True)
+        runner.settle.settle_s = 0.0
+        res = runner.run_step("bad_step", "Tap X")
+        assert res.success is False
+        assert "L2 VLM error" in res.blocked_reason
+
+        res_in = runner.run_step("type_zh", "Type", explicit_action="input", explicit_text="你好", max_recovery_attempts=0)
+        assert res_in.layer_used == "l1_rule"
+        assert res_in.action_spec is not None and res_in.action_spec.text == "你好"
+    finally:
+        utg.close()

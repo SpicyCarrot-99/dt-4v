@@ -1,6 +1,13 @@
-# Lightweight dependencies for Android (Termux / DSH on-device Shizuku mode)
-# Recommended on Termux first:
-#   pkg install python python-numpy opencv-python ffmpeg
+# Lightweight dependencies for Android (DSH proot Ubuntu / Termux Shizuku mode)
+#
+# On DSH proot Ubuntu:
+#   apt-get update && apt-get install -y python3-venv python3-pip ffmpeg adb
+#   python3 -m venv .venv && .venv/bin/pip install -r requirements-android.txt
+#
+# On Termux:
+#   pkg install python python-numpy opencv-python ffmpeg -y
+#   pip install -r requirements-android.txt
+opencv-python-headless>=4.9.0
 numpy>=1.26.0
 PyYAML>=6.0.1
 Pillow>=10.0.0

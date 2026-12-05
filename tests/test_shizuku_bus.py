@@ -110,3 +110,30 @@ def test_create_l0_bus_factory_adb_and_shizuku() -> None:
     assert isinstance(v2, ShizukuScrcpyPipe)
     assert isinstance(p2, ShizukuProtocolBridge)
     assert isinstance(t2, ScrcpyTouchInjector)
+
+
+def test_shizuku_pipe_autodetects_proto_major_and_streams_jar(monkeypatch, tmp_path) -> None:
+    fake_jar = tmp_path / "scrcpy-win64-v5.0.1" / "scrcpy-server"
+    fake_jar.parent.mkdir(parents=True)
+    fake_jar.write_bytes(b"JAR_BYTES")
+
+    pipe = ShizukuScrcpyPipe(rish_path="rish", server_path=str(fake_jar))
+    assert pipe.server_version == "5.0.1"
+    assert pipe._proto_major == 5
+
+    run_calls = []
+
+    class _Done:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    monkeypatch.setattr("src.l0_bus.shizuku_bus.subprocess.run", lambda cmd, **kw: (run_calls.append((cmd, kw)), _Done())[1])
+    monkeypatch.setattr("src.l0_bus.shizuku_bus.subprocess.Popen", lambda *a, **kw: None)
+    monkeypatch.setattr(pipe, "_connect_sockets", lambda _name: None)
+
+    pipe.start()
+    assert any("cat > /data/local/tmp/scrcpy-server.jar" in " ".join(c[0]) and c[1].get("input") == b"JAR_BYTES" for c in run_calls)
+
+    pipe.stop()
+    assert any("pkill -f" in " ".join(c[0]) for c in run_calls)

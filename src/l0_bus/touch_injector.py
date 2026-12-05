@@ -15,6 +15,7 @@ MSG_TYPE_INJECT_KEYCODE = 0
 MSG_TYPE_INJECT_TEXT = 1
 MSG_TYPE_INJECT_TOUCH_EVENT = 2
 MSG_TYPE_BACK_OR_SCREEN_ON = 4
+MSG_TYPE_SET_CLIPBOARD = 9
 
 ACTION_DOWN = 0
 ACTION_UP = 1
@@ -59,6 +60,11 @@ def pack_keycode_event(action: int, keycode: int, repeat: int = 0, metastate: in
 def pack_text_event(text: str) -> bytes:
     data = text.encode("utf-8")
     return struct.pack(">BI", MSG_TYPE_INJECT_TEXT, len(data)) + data
+
+
+def pack_set_clipboard_event(text: str, paste: bool = True, sequence: int = 0) -> bytes:
+    data = text.encode("utf-8")
+    return struct.pack(">BQBI", MSG_TYPE_SET_CLIPBOARD, int(sequence), 1 if paste else 0, len(data)) + data
 
 
 def pack_back_or_screen_on(action: int = ACTION_DOWN) -> bytes:
@@ -133,5 +139,10 @@ class ScrcpyTouchInjector(TouchBus):
         self._send(pack_back_or_screen_on(ACTION_UP))
 
     def inject_text(self, text: str) -> None:
-        if text:
+        if not text:
+            return
+        if all(ord(ch) < 128 for ch in text):
             self._send(pack_text_event(text))
+        else:
+            # scrcpy INJECT_TEXT is ASCII-only; non-ASCII/Chinese uses SET_CLIPBOARD + paste
+            self._send(pack_set_clipboard_event(text, paste=True))

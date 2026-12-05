@@ -10,7 +10,14 @@ from src.common.coords import NormBox, NormPoint
 from src.common.types import ForegroundApp, FramePacket, TrackMode
 from src.l0_bus.interfaces import TouchBus, VideoSource
 from src.l0_bus.ring_buffer import LatestFrameRingBuffer
-from src.l0_bus.touch_injector import ACTION_DOWN, MSG_TYPE_INJECT_TOUCH_EVENT, ScrcpyTouchInjector, pack_touch_event
+from src.l0_bus.touch_injector import (
+    ACTION_DOWN,
+    MSG_TYPE_INJECT_TEXT,
+    MSG_TYPE_INJECT_TOUCH_EVENT,
+    MSG_TYPE_SET_CLIPBOARD,
+    ScrcpyTouchInjector,
+    pack_touch_event,
+)
 from src.track_a.realtime_loop import OpenCVTemplateDetector, RealtimePixelLoop
 
 
@@ -43,6 +50,13 @@ def test_scrcpy_32byte_touch_packet_and_humanize() -> None:
     base_x, base_y = NormPoint(0.5, 0.5).to_pixel(1080, 2400)
     assert abs(hx - base_x) <= 3
     assert abs(hy - base_y) <= 3
+
+    sent_packets.clear()
+    inj.inject_text("hello")
+    assert sent_packets[0][0] == MSG_TYPE_INJECT_TEXT
+    inj.inject_text("打开显示")
+    assert sent_packets[1][0] == MSG_TYPE_SET_CLIPBOARD
+    assert "打开显示".encode("utf-8") in sent_packets[1]
 
 
 def test_arbitrator_zero_model_switch() -> None:

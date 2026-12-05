@@ -11,9 +11,10 @@ import struct
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Deque, Dict, List, Optional, Tuple
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from src.common.types import ForegroundApp, FramePacket
 from src.l0_bus.interfaces import ProtocolBus, VideoSource
@@ -194,7 +195,7 @@ class ShizukuScrcpyPipe(VideoSource):
         self.rish_path = rish_path if rish_path is not None else find_rish_executable()
         self.server_path = server_path if server_path is not None else find_scrcpy_server("")
         self.server_version = server_version or detect_scrcpy_server_version(self.server_path)
-        _, self._proto_major = parse_scrcpy_version(f"scrcpy {server_version}")
+        _, self._proto_major = parse_scrcpy_version(f"scrcpy {self.server_version}")
         self._socket_connector = socket_connector or _connect_abstract_unix
 
         self.ring_buffer = LatestFrameRingBuffer()
@@ -270,18 +271,19 @@ class ShizukuScrcpyPipe(VideoSource):
         self.last_error = ""
         self.server_logs.clear()
 
-        # Copy scrcpy-server into /data/local/tmp via rish
+        # Stream scrcpy-server bytes via rish stdin (works across proot / Termux boundaries)
+        with open(self.server_path, "rb") as f:
+            jar_bytes = f.read()
         cp_proc = subprocess.run(
-            [self.rish_path, "-c", f"cp {shlex.quote(self.server_path)} {self.DEVICE_SERVER_PATH}"],
+            [self.rish_path, "-c", f"cat > {self.DEVICE_SERVER_PATH} && chmod 644 {self.DEVICE_SERVER_PATH}"],
+            input=jar_bytes,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             env=_rish_env(),
-            timeout=5.0,
+            timeout=10.0,
         )
         if cp_proc.returncode != 0:
-            raise RuntimeError(f"Failed to stage scrcpy-server via rish: {cp_proc.stderr or cp_proc.stdout}")
+            err_msg = (cp_proc.stderr or cp_proc.stdout or b"").decode("utf-8", errors="replace")
+            raise RuntimeError(f"Failed to stage scrcpy-server via rish: {err_msg}")
 
         meta_opt = "send_stream_meta=true" if self._proto_major >= 4 else "send_codec_meta=true"
         server_cmd = (
@@ -371,3 +373,13 @@ class ShizukuScrcpyPipe(VideoSource):
             except Exception:
                 pass
             self._server_proc = None
+        if self.rish_path:
+            try:
+                subprocess.run(
+                    [self.rish_path, "-c", f"pkill -f 'scid={self._scid}' || true"],
+                    capture_output=True,
+                    env=_rish_env(),
+                    timeout=2.0,
+                )
+            except Exception:
+                pass

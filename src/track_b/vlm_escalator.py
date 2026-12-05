@@ -48,7 +48,8 @@ def encode_png_base64(image_bgr: np.ndarray) -> str:
 
 
 def parse_vlm_action_details(text: str) -> Dict[str, Any]:
-    raw = text.strip()
+    raw = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.DOTALL | re.IGNORECASE).strip()
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.DOTALL | re.IGNORECASE).strip()
     m = re.search(r"\{.*\}", raw, re.DOTALL)
     if not m:
         raise ValueError(f"No JSON object found in VLM output: {raw[:120]}")
@@ -115,7 +116,7 @@ class OpenAICompatBackend:
             model=self.model,
             messages=messages,
             temperature=0.0,
-            max_tokens=96,
+            max_tokens=256,
         )
         return resp.choices[0].message.content or ""
 
@@ -204,9 +205,15 @@ class VLMEscalator:
             crop_bgr, actual_box = crop_image_by_norm_box(frame_bgr, zoom_box)
             zoom_msgs = self.build_messages(task_prompt, crop_bgr, blacklisted_points=None, is_zoom=True)
             raw_zoom = backend.complete(zoom_msgs, crop_bgr, True)
-            _, local_pt, zoom_conf = parse_compact_vlm_json(raw_zoom)
-            pt = backproject_local_to_global(local_pt, actual_box)
-            conf = max(conf, zoom_conf)
+            zdet = parse_vlm_action_details(raw_zoom)
+            z_act, z_conf = zdet["action"], zdet["conf"]
+            if z_act in (ActionType.DONE, ActionType.BACK, ActionType.INPUT):
+                action = z_act
+                input_text = zdet["text"] or input_text
+                conf = max(conf, z_conf)
+            else:
+                pt = backproject_local_to_global(zdet["point"], actual_box)
+                conf = max(conf, z_conf)
             zoom_refined = True
 
         self.history_summaries.append(f"{tier}:{action.value}@{pt.to_grid1000()}(conf={conf:.2f})")
@@ -220,3 +227,7 @@ class VLMEscalator:
             reason=task_prompt,
             meta={"zoom_refined": zoom_refined},
         )
+
+    def record_outcome(self, outcome: str) -> None:
+        if self.history_summaries:
+            self.history_summaries[-1] = f"{self.history_summaries[-1]} -> {outcome}"

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
-import numpy as np
+from typing import TYPE_CHECKING, Tuple
+
+if TYPE_CHECKING:
+    import numpy as np
 
 
 def _clamp01(v: float) -> float:
@@ -109,7 +111,7 @@ def compute_half_zoom_box(center: NormPoint) -> NormBox:
     return NormBox(x1, y1, x1 + 0.5, y1 + 0.5)
 
 
-def crop_image_by_norm_box(image: np.ndarray, box: NormBox) -> Tuple[np.ndarray, NormBox]:
+def crop_image_by_norm_box(image: "np.ndarray", box: NormBox) -> Tuple["np.ndarray", NormBox]:
     """Crop image by NormBox and return (cropped_view, exact_actual_norm_box).
 
     Using exact integer slice boundaries for actual_norm_box guarantees < 1px

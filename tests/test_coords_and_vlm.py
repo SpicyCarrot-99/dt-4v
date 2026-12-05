@@ -73,7 +73,7 @@ def test_vlm_compact_json_no_cot_and_no_image_stacking() -> None:
 
 
 def test_vlm_swipe_xy2_and_input_text_parsing() -> None:
-    swipe_det = parse_vlm_action_details('{"action":"swipe","xy":[500,800],"xy2":[500,200],"conf":0.9}')
+    swipe_det = parse_vlm_action_details('<think>reasoning</think>```json\n{"action":"swipe","xy":[500,800],"xy2":[500,200],"conf":0.9}\n```')
     assert swipe_det["action"].value == "swipe"
     assert swipe_det["end_point"] is not None
     assert abs(swipe_det["end_point"].y - 0.2) < 1e-4
@@ -81,3 +81,15 @@ def test_vlm_swipe_xy2_and_input_text_parsing() -> None:
     inp_det = parse_vlm_action_details('{"action":"input","xy":[500,500],"text":"hello","conf":0.95}')
     assert inp_det["action"].value == "input"
     assert inp_det["text"] == "hello"
+
+    # Zoom refinement can switch action to DONE
+    def zoom_done_handler(prompt: str, img: np.ndarray, is_zoom: bool) -> str:
+        if not is_zoom:
+            return '{"action":"tap","xy":[500,500],"conf":0.4}'
+        return '{"action":"done","xy":[500,500],"conf":0.99}'
+
+    vlm = VLMEscalator(l15_backend=MockVLMBackend(handler=zoom_done_handler))
+    spec = vlm.ground("Finish", np.zeros((400, 200, 3), dtype=np.uint8), tier="l15")
+    assert spec.action.value == "done"
+    vlm.record_outcome("changed=True")
+    assert "changed=True" in vlm.history_summaries[-1]

@@ -97,11 +97,18 @@ class TrackBRunner:
         anchor_roi: Optional[NormBox],
         anchor_texts: Sequence[str],
         explicit_action: Optional[str],
+        explicit_text: str,
         force_tier: Optional[str],
     ) -> Tuple[ActionSpec, str]:
         blacklisted = self.anti_osc.get_blacklisted_norm_points(before_phash)
         if explicit_action == "back" and force_tier is None:
             return ActionSpec(action=ActionType.BACK, conf=1.0, source_layer="l1_rule", reason=prompt), "l1_rule"
+
+        if explicit_action == "input" and force_tier is None:
+            return (
+                ActionSpec(action=ActionType.INPUT, text=explicit_text, conf=1.0, source_layer="l1_rule", reason=prompt),
+                "l1_rule",
+            )
 
         if explicit_action == "swipe" and force_tier is None:
             start_pt = anchor_roi.center if anchor_roi else NormPoint(0.5, 0.72)
@@ -161,10 +168,14 @@ class TrackBRunner:
 
         # Layer 1.5: Local VLM
         if force_tier in (None, "l15") and (self.allow_mock_vlm or self.vlm.is_l15_configured):
-            cand = self.vlm.ground(prompt, frame, tier="l15", blacklisted_points=blacklisted)
-            if cand.point is None or not self.anti_osc.is_blacklisted(before_phash, cand.point):
-                if cand.conf >= 0.70 or force_tier == "l15":
-                    return cand, "l15"
+            try:
+                cand = self.vlm.ground(prompt, frame, tier="l15", blacklisted_points=blacklisted)
+                if cand.point is None or not self.anti_osc.is_blacklisted(before_phash, cand.point):
+                    if cand.conf >= 0.70 or force_tier == "l15":
+                        return cand, "l15"
+            except Exception as exc:
+                if force_tier == "l15" or (not self.allow_mock_vlm and not self.vlm.is_l2_configured):
+                    raise RuntimeError(f"L1.5 VLM error: {exc}") from exc
 
         # Layer 2: Cloud VLM Fallback
         if not self.allow_mock_vlm and not self.vlm.is_l2_configured:
@@ -172,8 +183,11 @@ class TrackBRunner:
                 "VLM not configured: copy .env.example to .env and set DT4V_L15_* or DT4V_L2_* "
                 "(or pass --allow-mock-vlm for dry test)"
             )
-        cand2 = self.vlm.ground(prompt, frame, tier="l2", blacklisted_points=blacklisted)
-        return cand2, "l2"
+        try:
+            cand2 = self.vlm.ground(prompt, frame, tier="l2", blacklisted_points=blacklisted)
+            return cand2, "l2"
+        except Exception as exc:
+            raise RuntimeError(f"L2 VLM error: {exc}") from exc
 
     def run_step(
         self,
@@ -183,6 +197,7 @@ class TrackBRunner:
         anchor_text: str = "",
         anchor_texts: Optional[Sequence[str]] = None,
         explicit_action: Optional[str] = None,
+        explicit_text: str = "",
         force_tier: Optional[str] = None,
         max_recovery_attempts: int = 1,
     ) -> ExecutionStepResult:
@@ -211,9 +226,10 @@ class TrackBRunner:
                     anchor_roi=anchor_roi,
                     anchor_texts=texts,
                     explicit_action=explicit_action,
+                    explicit_text=explicit_text,
                     force_tier=tier_override,
                 )
-            except RuntimeError as exc:
+            except Exception as exc:
                 return ExecutionStepResult(success=False, before_phash=before_phash, blocked_reason=str(exc))
 
             allowed, act_violation = self.safety.check_action(
@@ -251,6 +267,9 @@ class TrackBRunner:
                     spec.point,
                     is_recovery=(layer_used in ("l15", "l2")),
                 )
+            self.vlm.record_outcome(
+                f"changed={state_changed},pkg={after_fg.package}" + (f",alert={alert.code}" if alert else "")
+            )
 
             # Write back new UTG state & edge on verified success
             if state_changed and layer_used in ("l1_roi_anchor", "l15", "l2") and spec.point is not None:
@@ -304,6 +323,7 @@ class TrackBRunner:
                 anchor_text=str(step.get("anchor_text", "")),
                 anchor_texts=step.get("anchor_texts"),
                 explicit_action=step.get("action"),
+                explicit_text=str(step.get("text", "")),
             )
             results.append(res)
             if res.blocked_reason:
@@ -313,8 +333,10 @@ class TrackBRunner:
     def run_goal(self, goal: str, max_steps: int = 5) -> List[ExecutionStepResult]:
         """Execute a free-form natural language goal step-by-step until done or max_steps."""
         results: List[ExecutionStepResult] = []
-        for idx in range(max(1, max_steps)):
-            res = self.run_step(intent_key=f"goal_{idx + 1}", prompt=goal)
+        total = max(1, max_steps)
+        for idx in range(total):
+            step_prompt = f"[Step {idx + 1}/{total}] {goal}"
+            res = self.run_step(intent_key=f"goal_{idx + 1}", prompt=step_prompt)
             results.append(res)
             if res.blocked_reason:
                 break

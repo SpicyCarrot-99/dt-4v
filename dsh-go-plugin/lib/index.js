@@ -44,6 +44,8 @@ function resolveDt4vHome() {
     process.env.DT4V_HOME,
     saved,
     resolve(HERE, '..', '..'),
+    home ? join(home, 'workspace', 'dt-4v') : '',
+    dshHome ? join(dshHome, 'workspace', 'dt-4v') : '',
     home ? join(home, 'dt-4v') : '',
     dshHome ? join(dshHome, 'dt-4v') : '',
     process.cwd(),
@@ -60,7 +62,7 @@ function resolvePython(home) {
   if (existsSync(winVenv)) return winVenv
   const nixVenv = join(home, '.venv', 'bin', 'python')
   if (existsSync(nixVenv)) return nixVenv
-  return 'python'
+  return process.platform === 'win32' ? 'python' : 'python3'
 }
 
 function listFlows(home) {
@@ -76,22 +78,11 @@ function listFlows(home) {
   return [{ label: 'demo_settings.yaml', value: DEFAULT_FLOW }]
 }
 
-const runs = new Map()
+// Shared runtime state across features & session.tab; drafts stay per-session
 const drafts = new Map()
 const keyOf = (scope) => scope?.sessionId ?? 'default'
 
-function killChildTree(child) {
-  if (!child) return
-  try {
-    if (process.platform === 'win32' && child.pid) {
-      execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {})
-    } else {
-      child.kill('SIGTERM')
-    }
-  } catch {}
-}
-
-function blankState() {
+const shared = (() => {
   const saved = loadSettings()
   return {
     status: 'idle',
@@ -104,6 +95,8 @@ function blankState() {
     humanize: Boolean(saved.humanize ?? true),
     deviceSummary: '未探测（点「探测设备」刷新）',
     fgSummary: '—',
+    previewImage: '',
+    pendingSensitive: null,
     log: [],
     output: '',
     error: '',
@@ -111,18 +104,13 @@ function blankState() {
     endedAt: 0,
     child: null,
   }
-}
+})()
 
-function stateOf(key) {
-  if (!runs.has(key)) runs.set(key, blankState())
-  return runs.get(key)
-}
-
-function pushLog(state, line) {
+function pushLog(line) {
   const text = String(line ?? '').trim()
   if (!text) return
-  state.log.push(text)
-  if (state.log.length > MAX_LOG) state.log.splice(0, state.log.length - MAX_LOG)
+  shared.log.push(text)
+  if (shared.log.length > MAX_LOG) shared.log.splice(0, shared.log.length - MAX_LOG)
 }
 
 function readEventValue(event) {
@@ -132,17 +120,28 @@ function readEventValue(event) {
   return event?.value?.value
 }
 
-function probeAsync(state) {
+function killChildTree(child) {
+  if (!child) return
+  try {
+    if (process.platform === 'win32' && child.pid) {
+      execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {})
+    } else {
+      child.kill('SIGTERM')
+    }
+  } catch {}
+}
+
+function probeAsync(signal) {
   const home = resolveDt4vHome()
   const py = resolvePython(home)
   return new Promise((resolvePromise) => {
-    execFile(
+    const child = execFile(
       py,
-      ['-m', 'src.cli', 'probe'],
-      { cwd: home, timeout: 15_000, windowsHide: true },
+      ['-u', '-m', 'src.cli', 'probe'],
+      { cwd: home, timeout: 18_000, windowsHide: true },
       (err, stdout, stderr) => {
         if (err) {
-          state.error = `探测失败：${stderr || err.message}`
+          shared.error = `探测失败：${(stderr || err.message).slice(0, 240)}`
           return resolvePromise({ ok: false })
         }
         try {
@@ -155,95 +154,108 @@ function probeAsync(state) {
             ? `Shizuku 就绪 (${info.shizuku?.uid_info || 'shell'})`
             : `ADB: ${devs} · scrcpy ${info.scrcpy_version || '未安装'}`
           const vlmLabel = (info.vlm_l15_configured || info.vlm_l2_configured) ? 'VLM 已配置' : 'VLM 未配置'
-          state.deviceSummary = `${transLabel} · ${vlmLabel}`
-          state.fgSummary = info.foreground_app || '—'
-          state.error = ''
+          shared.deviceSummary = `${transLabel} · ${vlmLabel}`
+          shared.fgSummary = info.foreground_app || (info.setup_hint && info.setup_hint !== 'ready' ? info.setup_hint : '—')
+          shared.error = ''
           resolvePromise({ ok: true })
         } catch {
-          state.error = '探测输出解析失败'
+          shared.error = '探测输出解析失败'
           resolvePromise({ ok: false })
         }
       },
     )
+    if (signal) {
+      signal.addEventListener('abort', () => killChildTree(child), { once: true })
+    }
   })
 }
 
-function startCliTask(state, args, label) {
-  if (state.status === 'running') {
-    killChildTree(state.child)
+function startCliTask(args, label, onJsonLine) {
+  if (shared.status === 'running') {
+    killChildTree(shared.child)
   }
   const home = resolveDt4vHome()
   const py = resolvePython(home)
-  state.status = 'running'
-  state.error = ''
-  state.output = ''
-  state.log = []
-  state.startedAt = Date.now()
-  state.endedAt = 0
-  pushLog(state, `开始：${label}`)
+  shared.status = 'running'
+  shared.error = ''
+  shared.output = ''
+  shared.pendingSensitive = null
+  shared.log = []
+  shared.startedAt = Date.now()
+  shared.endedAt = 0
+  pushLog(`开始：${label}`)
 
   let child
   try {
-    child = spawn(py, args, {
+    child = spawn(py, ['-u', ...args], {
       cwd: home,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     })
   } catch (err) {
-    state.status = 'error'
-    state.error = `启动失败：${err?.message ?? err}`
-    state.endedAt = Date.now()
+    shared.status = 'error'
+    shared.error = `启动失败：${err?.message ?? err}`
+    shared.endedAt = Date.now()
     return
   }
-  state.child = child
+  shared.child = child
 
   let buf = ''
   child.stdout.on('data', (chunk) => {
     const txt = chunk.toString()
-    state.output += txt
+    shared.output += txt
     buf += txt
     let idx
     while ((idx = buf.indexOf('\n')) >= 0) {
       const line = buf.slice(0, idx).trim()
       buf = buf.slice(idx + 1)
-      if (line) pushLog(state, line)
+      if (!line) continue
+      if (onJsonLine && line.startsWith('{')) {
+        try {
+          onJsonLine(JSON.parse(line))
+        } catch {}
+      }
+      if (/RED_ZONE_CONFIRM_REQUIRED|Safety pause:/i.test(line)) {
+        shared.pendingSensitive = { args, label }
+      }
+      pushLog(line)
     }
   })
 
   child.stderr.on('data', (chunk) => {
     const txt = chunk.toString().trim()
     if (txt) {
-      state.error = txt.slice(-300)
-      pushLog(state, `[stderr] ${txt.slice(-160)}`)
+      shared.error = txt.slice(-300)
+      pushLog(`[stderr] ${txt.slice(-160)}`)
     }
   })
 
   child.on('error', (err) => {
-    state.status = 'error'
-    state.error = `进程异常：${err?.message ?? err}`
-    state.endedAt = Date.now()
+    shared.status = 'error'
+    shared.error = `进程异常：${err?.message ?? err}`
+    shared.endedAt = Date.now()
   })
 
   child.on('close', (code) => {
-    state.child = null
-    state.endedAt = Date.now()
-    if (buf.trim()) pushLog(state, buf.trim())
+    shared.child = null
+    shared.endedAt = Date.now()
+    if (buf.trim()) pushLog(buf.trim())
     if (code === 0) {
-      state.status = 'done'
-      pushLog(state, '执行完成')
-    } else if (state.status !== 'error') {
-      state.status = 'error'
-      state.error = state.error || `退出码 ${code}`
-      pushLog(state, `执行失败（退出码 ${code}）`)
+      shared.status = 'done'
+      pushLog('执行完成')
+    } else if (shared.status !== 'error') {
+      shared.status = 'error'
+      shared.error = shared.error || `退出码 ${code}`
+      pushLog(`执行失败（退出码 ${code}）`)
     }
   })
 
   const timer = setTimeout(() => {
     killChildTree(child)
-    if (state.status === 'running') {
-      state.status = 'error'
-      state.error = '执行超时，已自动停止'
-      state.endedAt = Date.now()
+    if (shared.status === 'running') {
+      shared.status = 'error'
+      shared.error = '执行超时，已自动停止'
+      shared.endedAt = Date.now()
     }
   }, TIMEOUT_MS)
   timer.unref?.()
@@ -252,103 +264,118 @@ function startCliTask(state, args, label) {
 function buildView(caps) {
   const zh = !String(caps?.locale).startsWith('en')
   const flows = listFlows(resolveDt4vHome())
-  return {
-    v: 2,
-    type: 'stack',
+  const children = [
+    {
+      type: 'list',
+      items: [
+        { title: { $: 'data.deviceSummary' }, subtitle: { $: 'data.fgSummary' }, icon: 'phone' },
+      ],
+    },
+    {
+      type: 'textField',
+      label: zh ? '自然语言指令（或选下方 YAML 流程）' : 'Natural Language Goal',
+      placeholder: zh ? '如：打开手机设置里的显示与亮度' : 'e.g. Open Display settings',
+      value: { $: 'data.goal' },
+      onChange: 'editGoal',
+    },
+    {
+      type: 'select',
+      label: zh ? '预设流程 (YAML)' : 'Preset Flow (YAML)',
+      value: { $: 'data.flow' },
+      options: flows,
+      onChange: 'pickFlow',
+    },
+    {
+      type: 'actions',
+      items: [
+        { label: zh ? '执行指令' : 'Run Goal', action: 'runGoal', icon: 'play' },
+        { label: zh ? '运行流程' : 'Run Flow', action: 'runFlow', icon: 'workflow' },
+        { label: zh ? '停止' : 'Stop', action: 'stopTask', icon: 'stop' },
+        { label: zh ? '探测设备' : 'Probe', action: 'probe', icon: 'refresh' },
+      ],
+    },
+    {
+      type: 'progress',
+      value: { $: 'data.pct' },
+      max: 100,
+      label: { $: 'data.statusLabel' },
+      caption: { $: 'data.caption' },
+    },
+    { type: 'list', items: { $: 'data.recentLog' } },
+  ]
+
+  if (shared.previewImage) {
+    children.push({
+      type: 'image',
+      src: { $: 'data.previewImage' },
+      alt: zh ? '最新抓帧预览' : 'Latest snapshot',
+    })
+  }
+
+  if (shared.pendingSensitive) {
+    children.push({
+      type: 'actions',
+      items: [
+        { label: zh ? '确认放行敏感操作' : 'Confirm Sensitive', action: 'confirmSensitive', icon: 'warning' },
+      ],
+    })
+  }
+
+  children.push({
+    type: 'collapsible',
+    label: zh ? '高级设置与工具' : 'Advanced & Tools',
+    expanded: false,
     children: [
       {
-        type: 'list',
-        items: [
-          { title: { $: 'data.deviceSummary' }, subtitle: { $: 'data.fgSummary' }, icon: 'phone' },
+        type: 'select',
+        label: zh ? '传输通道' : 'Transport',
+        value: { $: 'data.transport' },
+        options: [
+          { label: zh ? '自动 (PC走ADB / 手机走Shizuku)' : 'Auto', value: 'auto' },
+          { label: zh ? 'ADB (USB / 无线调试)' : 'ADB', value: 'adb' },
+          { label: zh ? 'Shizuku (手机脱机直连)' : 'Shizuku (On-device)', value: 'shizuku' },
         ],
+        onChange: 'pickTransport',
       },
       {
         type: 'textField',
-        label: zh ? '自然语言指令（或选下方 YAML 流程）' : 'Natural Language Goal',
-        placeholder: zh ? '如：打开手机设置里的显示与亮度' : 'e.g. Open Display settings',
-        value: { $: 'data.goal' },
-        onChange: 'editGoal',
+        label: zh ? '设备序列号（留空自动）' : 'ADB Serial (optional)',
+        placeholder: 'e.g. e02ee5c6',
+        value: { $: 'data.serial' },
+        onChange: 'editSerial',
       },
       {
-        type: 'select',
-        label: zh ? '预设流程 (YAML)' : 'Preset Flow (YAML)',
-        value: { $: 'data.flow' },
-        options: flows,
-        onChange: 'pickFlow',
+        type: 'textField',
+        label: zh ? 'DT-4V 项目目录（可选）' : 'DT-4V Home Path (optional)',
+        placeholder: 'DT4V_HOME',
+        value: { $: 'data.dt4vHome' },
+        onChange: 'editHome',
+      },
+      {
+        type: 'toggle',
+        label: zh ? '离线 Mock 演练模式' : 'Offline Mock Mode',
+        value: { $: 'data.mock' },
+        onChange: 'toggleMock',
+      },
+      {
+        type: 'toggle',
+        label: zh ? '触控拟人偏移 (humanize)' : 'Humanize Touch',
+        value: { $: 'data.humanize' },
+        onChange: 'toggleHumanize',
       },
       {
         type: 'actions',
         items: [
-          { label: zh ? '执行指令' : 'Run Goal', action: 'runGoal', icon: 'play', style: 'primary' },
-          { label: zh ? '运行流程' : 'Run Flow', action: 'runFlow', icon: 'workflow' },
-          { label: zh ? '停止' : 'Stop', action: 'stopTask', icon: 'stop' },
-          { label: zh ? '探测设备' : 'Probe', action: 'probe', icon: 'refresh' },
-        ],
-      },
-      {
-        type: 'progress',
-        value: { $: 'data.pct' },
-        max: 100,
-        label: { $: 'data.statusLabel' },
-        caption: { $: 'data.caption' },
-        tone: 'info',
-      },
-      { type: 'list', items: { $: 'data.recentLog' } },
-      {
-        type: 'collapsible',
-        label: zh ? '高级设置与工具' : 'Advanced & Tools',
-        expanded: false,
-        children: [
-          {
-            type: 'select',
-            label: zh ? '传输通道' : 'Transport',
-            value: { $: 'data.transport' },
-            options: [
-              { label: zh ? '自动 (PC走ADB / 手机走Shizuku)' : 'Auto', value: 'auto' },
-              { label: zh ? 'ADB (USB / 无线调试)' : 'ADB', value: 'adb' },
-              { label: zh ? 'Shizuku (手机脱机直连)' : 'Shizuku (On-device)', value: 'shizuku' },
-            ],
-            onChange: 'pickTransport',
-          },
-          {
-            type: 'textField',
-            label: zh ? '设备序列号（留空自动）' : 'ADB Serial (optional)',
-            placeholder: 'e.g. e02ee5c6',
-            value: { $: 'data.serial' },
-            onChange: 'editSerial',
-          },
-          {
-            type: 'textField',
-            label: zh ? 'DT-4V 项目目录（可选）' : 'DT-4V Home Path (optional)',
-            placeholder: 'DT4V_HOME',
-            value: { $: 'data.dt4vHome' },
-            onChange: 'editHome',
-          },
-          {
-            type: 'toggle',
-            label: zh ? '离线 Mock 演练模式' : 'Offline Mock Mode',
-            value: { $: 'data.mock' },
-            onChange: 'toggleMock',
-          },
-          {
-            type: 'toggle',
-            label: zh ? '触控拟人偏移 (humanize)' : 'Humanize Touch',
-            value: { $: 'data.humanize' },
-            onChange: 'toggleHumanize',
-          },
-          {
-            type: 'actions',
-            items: [
-              { label: zh ? '抓帧自检' : 'Snapshot', action: 'runSnap', icon: 'camera' },
-              { label: zh ? '延迟压测' : 'Bench', action: 'runBench', icon: 'chart' },
-              { label: zh ? '复制日志' : 'Copy', action: 'copyOut', icon: 'copy' },
-              { label: zh ? '放输入框' : 'To Box', action: 'insertOut', icon: 'paste' },
-            ],
-          },
+          { label: zh ? '抓帧自检' : 'Snapshot', action: 'runSnap', icon: 'camera' },
+          { label: zh ? '延迟压测' : 'Bench', action: 'runBench', icon: 'chart' },
+          { label: zh ? '复制日志' : 'Copy', action: 'copyOut', icon: 'copy' },
+          { label: zh ? '放输入框' : 'To Box', action: 'insertOut', icon: 'paste' },
         ],
       },
     ],
-  }
+  })
+
+  return { v: 2, type: 'stack', children }
 }
 
 export const name = 'local-dt4v'
@@ -360,7 +387,7 @@ export function apply(ctx) {
       const draft = String(scope?.draft ?? '').trim()
       if (draft) {
         drafts.set(key, draft)
-        stateOf(key).goal = draft
+        shared.goal = draft
       }
       return { open: 'panel:dt4v-panel' }
     })
@@ -369,37 +396,37 @@ export function apply(ctx) {
       view: (scope, caps) => buildView(caps),
       data: (scope, emit, caps) => {
         const key = keyOf(scope)
-        const s = stateOf(key)
         const zh = !String(caps?.locale).startsWith('en')
         let last = ''
         const push = () => {
-          const secs = s.startedAt
-            ? Math.max(0, Math.round(((s.endedAt || Date.now()) - s.startedAt) / 1000))
+          const secs = shared.startedAt
+            ? Math.max(0, Math.round(((shared.endedAt || Date.now()) - shared.startedAt) / 1000))
             : 0
-          const pct = s.status === 'running'
-            ? Math.min(92, 10 + s.log.length * 10)
-            : s.status === 'done' || s.status === 'error' ? 100 : 0
-          const statusLabel = s.status === 'running'
+          const pct = shared.status === 'running'
+            ? Math.min(92, 10 + shared.log.length * 10)
+            : shared.status === 'done' || shared.status === 'error' ? 100 : 0
+          const statusLabel = shared.status === 'running'
             ? (zh ? '正在执行…' : 'Running…')
-            : s.status === 'done'
+            : shared.status === 'done'
               ? (zh ? '执行完成' : 'Done')
-              : s.status === 'error'
+              : shared.status === 'error'
                 ? (zh ? '执行出错' : 'Failed')
                 : (zh ? '就绪' : 'Ready')
           const payload = {
-            deviceSummary: s.deviceSummary,
-            fgSummary: s.fgSummary,
-            goal: drafts.get(key) ?? s.goal ?? '',
-            flow: s.flow,
-            serial: s.serial,
-            transport: s.transport,
-            dt4vHome: s.dt4vHome,
-            mock: s.mock,
-            humanize: s.humanize,
+            deviceSummary: shared.deviceSummary,
+            fgSummary: shared.fgSummary,
+            goal: drafts.get(key) ?? shared.goal ?? '',
+            flow: shared.flow,
+            serial: shared.serial,
+            transport: shared.transport,
+            dt4vHome: shared.dt4vHome,
+            mock: shared.mock,
+            humanize: shared.humanize,
+            previewImage: shared.previewImage,
             pct,
             statusLabel,
-            caption: s.error ? `${secs}s · ${s.error}` : `${secs}s · ${s.transport}`,
-            recentLog: s.log.slice(-8),
+            caption: shared.error ? `${secs}s · ${shared.error}` : `${secs}s · ${shared.transport}`,
+            recentLog: shared.log.slice(-8),
           }
           const sig = JSON.stringify(payload)
           if (sig !== last) {
@@ -416,16 +443,15 @@ export function apply(ctx) {
         editGoal: (scope, event) => {
           const val = readEventValue(event)
           if (typeof val === 'string') {
-            const key = keyOf(scope)
-            drafts.set(key, val)
-            stateOf(key).goal = val
+            drafts.set(keyOf(scope), val)
+            shared.goal = val
           }
           return {}
         },
         pickFlow: (scope, event) => {
           const val = String(readEventValue(event) ?? '')
           if (val) {
-            stateOf(keyOf(scope)).flow = val
+            shared.flow = val
             saveSettings({ flow: val })
           }
           return { toast: val || '已更新流程' }
@@ -434,7 +460,7 @@ export function apply(ctx) {
           const val = readEventValue(event)
           if (typeof val === 'string') {
             const cleanVal = val.trim()
-            stateOf(keyOf(scope)).serial = cleanVal
+            shared.serial = cleanVal
             saveSettings({ serial: cleanVal })
           }
           return {}
@@ -443,89 +469,93 @@ export function apply(ctx) {
           const val = readEventValue(event)
           if (typeof val === 'string') {
             const cleanVal = val.trim()
-            stateOf(keyOf(scope)).dt4vHome = cleanVal
+            shared.dt4vHome = cleanVal
             saveSettings({ dt4vHome: cleanVal })
           }
-          return {}
+          return { refresh: true, toast: '项目目录已更新' }
         },
         pickTransport: (scope, event) => {
           const val = String(readEventValue(event) ?? 'auto')
           if (['auto', 'adb', 'shizuku'].includes(val)) {
-            stateOf(keyOf(scope)).transport = val
+            shared.transport = val
             saveSettings({ transport: val })
           }
           return { toast: `传输通道：${val}` }
         },
         toggleMock: (scope, event) => {
-          const s = stateOf(keyOf(scope))
           const raw = readEventValue(event)
-          s.mock = typeof raw === 'boolean' ? raw : !s.mock
-          saveSettings({ mock: s.mock })
-          return { toast: s.mock ? '已开启离线 Mock' : '已切换为真机模式' }
+          shared.mock = typeof raw === 'boolean' ? raw : !shared.mock
+          saveSettings({ mock: shared.mock })
+          return { toast: shared.mock ? '已开启离线 Mock' : '已切换为真机模式' }
         },
         toggleHumanize: (scope, event) => {
-          const s = stateOf(keyOf(scope))
           const raw = readEventValue(event)
-          s.humanize = typeof raw === 'boolean' ? raw : !s.humanize
-          saveSettings({ humanize: s.humanize })
-          return { toast: s.humanize ? '已开启拟人偏移' : '已关闭拟人偏移' }
+          shared.humanize = typeof raw === 'boolean' ? raw : !shared.humanize
+          saveSettings({ humanize: shared.humanize })
+          return { toast: shared.humanize ? '已开启拟人偏移' : '已关闭拟人偏移' }
         },
-        probe: async (scope) => {
-          const s = stateOf(keyOf(scope))
-          const res = await probeAsync(s)
-          return { toast: res.ok ? '设备探测完成' : (s.error || '探测失败'), refresh: true }
-        },
+        probe: () => ({
+          pending: { label: '正在探测设备…', timeoutMs: 20_000 },
+          result: async (signal) => {
+            const res = await probeAsync(signal)
+            return { toast: res.ok ? '设备探测完成' : (shared.error || '探测失败'), refresh: true }
+          },
+        }),
         runGoal: (scope) => {
           const key = keyOf(scope)
-          const s = stateOf(key)
-          const goal = String(drafts.get(key) ?? s.goal ?? '').trim()
+          const goal = String(drafts.get(key) ?? shared.goal ?? '').trim()
           if (!goal) return { toast: '请先输入自然语言指令' }
-          const args = ['-m', 'src.cli', 'do', goal, '--transport', s.transport || 'auto']
-          if (s.mock) args.push('--mock')
-          if (s.serial) args.push('--serial', s.serial)
-          if (!s.humanize) args.push('--no-humanize')
-          startCliTask(s, args, `执行指令：${goal.slice(0, 24)}`)
+          const args = ['-m', 'src.cli', 'do', goal, '--transport', shared.transport || 'auto']
+          if (shared.mock) args.push('--mock')
+          if (shared.serial) args.push('--serial', shared.serial)
+          if (!shared.humanize) args.push('--no-humanize')
+          startCliTask(args, `执行指令：${goal.slice(0, 24)}`)
           return { toast: '已启动指令执行', refresh: true }
         },
-        runFlow: (scope) => {
-          const s = stateOf(keyOf(scope))
-          const args = ['-m', 'src.cli', 'run-flow', s.flow, '--transport', s.transport || 'auto']
-          if (s.mock) args.push('--mock')
-          if (s.serial) args.push('--serial', s.serial)
-          if (!s.humanize) args.push('--no-humanize')
-          startCliTask(s, args, `运行流程 ${s.flow}`)
+        runFlow: () => {
+          const args = ['-m', 'src.cli', 'run-flow', shared.flow, '--transport', shared.transport || 'auto']
+          if (shared.mock) args.push('--mock')
+          if (shared.serial) args.push('--serial', shared.serial)
+          if (!shared.humanize) args.push('--no-humanize')
+          startCliTask(args, `运行流程 ${shared.flow}`)
           return { toast: '已启动 DT-4V 流程', refresh: true }
         },
-        runSnap: (scope) => {
-          const s = stateOf(keyOf(scope))
-          const args = ['-m', 'src.cli', 'snapshot', '--out', 'snapshot.png', '--transport', s.transport || 'auto']
-          if (s.serial) args.push('--serial', s.serial)
-          startCliTask(s, args, '抓取实时帧 snapshot.png')
+        confirmSensitive: () => {
+          const pending = shared.pendingSensitive
+          if (!pending) return { toast: '没有待确认的敏感操作' }
+          shared.pendingSensitive = null
+          startCliTask([...pending.args, '--confirm-sensitive'], `${pending.label}（已人工放行）`)
+          return { toast: '已人工确认并重试', refresh: true }
+        },
+        runSnap: () => {
+          const args = ['-m', 'src.cli', 'snapshot', '--out', 'snapshot.png', '--preview-b64', '--transport', shared.transport || 'auto']
+          if (shared.serial) args.push('--serial', shared.serial)
+          startCliTask(args, '抓取实时帧 snapshot.png', (obj) => {
+            if (typeof obj?.preview_data_uri === 'string' && obj.preview_data_uri.length < 60_000) {
+              shared.previewImage = obj.preview_data_uri
+            }
+          })
           return { toast: '正在抓帧…', refresh: true }
         },
-        runBench: (scope) => {
-          const s = stateOf(keyOf(scope))
-          startCliTask(s, ['bench/bench_latency.py'], '延迟压测')
+        runBench: () => {
+          startCliTask(['bench/bench_latency.py'], '延迟压测')
           return { toast: '正在运行压测…', refresh: true }
         },
-        stopTask: (scope) => {
-          const s = stateOf(keyOf(scope))
-          if (s.status !== 'running') return { toast: '当前没有运行中的任务' }
-          killChildTree(s.child)
-          s.status = 'error'
-          s.error = '已手动停止'
-          s.endedAt = Date.now()
+        stopTask: () => {
+          if (shared.status !== 'running') return { toast: '当前没有运行中的任务' }
+          killChildTree(shared.child)
+          shared.status = 'error'
+          shared.error = '已手动停止'
+          shared.endedAt = Date.now()
           return { toast: '已停止', refresh: true }
         },
-        copyOut: (scope) => {
-          const s = stateOf(keyOf(scope))
-          const txt = (s.output || s.log.join('\n')).trim()
+        copyOut: () => {
+          const txt = (shared.output || shared.log.join('\n')).trim()
           if (!txt) return { toast: '暂无日志可复制' }
           return { copy: txt.slice(0, MAX_COPY), toast: '已复制日志' }
         },
-        insertOut: (scope) => {
-          const s = stateOf(keyOf(scope))
-          const txt = (s.output || s.log.join('\n')).trim()
+        insertOut: () => {
+          const txt = (shared.output || shared.log.join('\n')).trim()
           if (!txt) return { toast: '暂无日志可插入' }
           return { insert: txt.slice(0, MAX_INSERT), toast: '已放入输入框' }
         },

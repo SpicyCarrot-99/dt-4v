@@ -2,111 +2,141 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import importlib
 import json
 import os
 import sys
-from typing import Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
-import cv2
-import numpy as np
-
-from src.common.coords import NormBox, NormPoint
 from src.common.env import load_dotenv_file
-from src.common.types import ForegroundApp, FramePacket, TrackMode
-from src.engine import DT4VEngine, cli_confirm_callback
-from src.guardrails.safety import SafetyGuard
-from src.l0_bus.factory import create_l0_bus, resolve_transport
-from src.l0_bus.interfaces import ProtocolBus, TouchBus, VideoSource
-from src.l0_bus.protocol_bridge import AdbProtocolBridge
-from src.l0_bus.ring_buffer import LatestFrameRingBuffer
-from src.l0_bus.scrcpy_pipe import probe_l0_environment
-from src.l0_bus.shizuku_bus import probe_shizuku_environment
-from src.track_a.realtime_loop import OpenCVTemplateDetector, RealtimePixelLoop, YoloV11OnnxDetector
-from src.track_b.l1_utg import SQLiteUTG
-from src.track_b.runner import TrackBRunner
-from src.track_b.vlm_escalator import VLMEscalator
 
 
-class _MockVideoSource(VideoSource):
-    def __init__(self, w: int = 1080, h: int = 2400) -> None:
-        self.w, self.h = w, h
-        self.buf = LatestFrameRingBuffer()
-        self._step = 0
-        self._push_synthetic(0)
-
-    def _push_synthetic(self, seed: int) -> None:
-        img = np.full((self.h, self.w, 3), 240, dtype=np.uint8)
-        cv2.rectangle(img, (80, 200 + (seed % 5) * 180), (1000, 320 + (seed % 5) * 180), (40 + seed * 30, 120, 210), -1)
-        self.buf.push(img, source="mock")
-
-    def start(self) -> None:
-        pass
-
-    def stop(self) -> None:
-        pass
-
-    def get_latest_frame(self) -> Optional[FramePacket]:
-        return self.buf.get_latest()
-
-    def wait_for_frame(self, after_seq: int = 0, timeout: float = 1.0) -> Optional[FramePacket]:
-        pkt = self.buf.get_latest()
-        if pkt is not None and pkt.seq > after_seq:
-            return pkt
-        self._step += 1
-        self._push_synthetic(self._step)
-        return self.buf.get_latest()
-
-    def get_resolution(self) -> Tuple[int, int]:
-        return self.w, self.h
+def _probe_python_packages() -> List[str]:
+    required = ["cv2", "numpy", "yaml", "PIL", "openai"]
+    missing = []
+    for mod in required:
+        try:
+            importlib.import_module(mod)
+        except Exception:
+            missing.append(mod)
+    return missing
 
 
-class _MockTouchBus(TouchBus):
-    def __init__(self, video: _MockVideoSource) -> None:
-        self.video = video
-        self.actions: list[str] = []
+def _make_mock_bus():
+    import cv2
+    import numpy as np
+    from src.common.coords import NormPoint
+    from src.common.types import ForegroundApp, FramePacket
+    from src.l0_bus.interfaces import ProtocolBus, TouchBus, VideoSource
+    from src.l0_bus.ring_buffer import LatestFrameRingBuffer
 
-    def tap(self, pt: NormPoint, humanize: bool = False) -> None:
-        self.actions.append(f"tap@{pt.to_grid1000()}")
-        self.video._step += 1
-        self.video._push_synthetic(self.video._step)
+    class _MockVideoSource(VideoSource):
+        def __init__(self, w: int = 1080, h: int = 2400) -> None:
+            self.w, self.h = w, h
+            self.buf = LatestFrameRingBuffer()
+            self._step = 0
+            self._push_synthetic(0)
 
-    def swipe(self, start: NormPoint, end: NormPoint, duration_ms: int = 250, steps: int = 10, humanize: bool = False) -> None:
-        self.actions.append(f"swipe@{start.to_grid1000()}->{end.to_grid1000()}")
-        self.video._step += 1
-        self.video._push_synthetic(self.video._step)
+        def _push_synthetic(self, seed: int) -> None:
+            img = np.full((self.h, self.w, 3), 240, dtype=np.uint8)
+            cv2.rectangle(img, (80, 200 + (seed % 5) * 180), (1000, 320 + (seed % 5) * 180), (40 + seed * 30, 120, 210), -1)
+            self.buf.push(img, source="mock")
 
-    def press_back(self) -> None:
-        self.actions.append("back")
-        self.video._step += 1
-        self.video._push_synthetic(self.video._step)
+        def start(self) -> None: pass
+        def stop(self) -> None: pass
+        def get_latest_frame(self) -> Optional[FramePacket]: return self.buf.get_latest()
 
-    def inject_text(self, text: str) -> None:
-        self.actions.append(f"input:{text}")
-        self.video._step += 1
-        self.video._push_synthetic(self.video._step)
+        def wait_for_frame(self, after_seq: int = 0, timeout: float = 1.0) -> Optional[FramePacket]:
+            pkt = self.buf.get_latest()
+            if pkt is not None and pkt.seq > after_seq:
+                return pkt
+            self._step += 1
+            self._push_synthetic(self._step)
+            return self.buf.get_latest()
 
+        def get_resolution(self) -> Tuple[int, int]: return self.w, self.h
 
-class _MockProtocolBus(ProtocolBus):
-    def launch_intent(self, uri_or_component: str) -> bool:
-        return True
+    class _MockTouchBus(TouchBus):
+        def __init__(self, video: _MockVideoSource) -> None:
+            self.video = video
+            self.actions: list[str] = []
 
-    def get_foreground_app(self) -> ForegroundApp:
-        return ForegroundApp(package="com.android.settings", activity=".Settings")
+        def tap(self, pt: NormPoint, humanize: bool = False) -> None:
+            self.actions.append(f"tap@{pt.to_grid1000()}")
+            self.video._step += 1
+            self.video._push_synthetic(self.video._step)
+
+        def swipe(self, start: NormPoint, end: NormPoint, duration_ms: int = 250, steps: int = 10, humanize: bool = False) -> None:
+            self.actions.append(f"swipe@{start.to_grid1000()}->{end.to_grid1000()}")
+            self.video._step += 1
+            self.video._push_synthetic(self.video._step)
+
+        def press_back(self) -> None:
+            self.actions.append("back")
+            self.video._step += 1
+            self.video._push_synthetic(self.video._step)
+
+        def inject_text(self, text: str) -> None:
+            self.actions.append(f"input:{text}")
+            self.video._step += 1
+            self.video._push_synthetic(self.video._step)
+
+    class _MockProtocolBus(ProtocolBus):
+        def launch_intent(self, uri_or_component: str) -> bool: return True
+        def get_foreground_app(self) -> ForegroundApp: return ForegroundApp(package="com.android.settings", activity=".Settings")
+
+    video = _MockVideoSource()
+    return video, _MockTouchBus(video), _MockProtocolBus()
 
 
 def cmd_probe() -> int:
+    from src.l0_bus.factory import resolve_transport
+    from src.l0_bus.protocol_bridge import AdbProtocolBridge
+    from src.l0_bus.scrcpy_pipe import probe_l0_environment
+    from src.l0_bus.shizuku_bus import probe_shizuku_environment
+
     rep = probe_l0_environment()
-    vlm = VLMEscalator()
-    out = dict(rep.__dict__)
-    out["recommended_transport"] = resolve_transport("auto")
-    out["shizuku"] = probe_shizuku_environment()
-    out["vlm_l15_configured"] = vlm.is_l15_configured
-    out["vlm_l2_configured"] = vlm.is_l2_configured
+    shizuku = probe_shizuku_environment()
+    rec = resolve_transport("auto")
+    missing_pkgs = _probe_python_packages()
+    l15_ok = bool(os.environ.get("DT4V_L15_BASE_URL", "").strip() and os.environ.get("DT4V_L15_MODEL", "").strip())
+    l2_ok = bool(os.environ.get("DT4V_L2_BASE_URL", "").strip() and os.environ.get("DT4V_L2_MODEL", "").strip())
+
+    adb_ready = bool(rep.adb_path and rep.devices and rep.scrcpy_server_path)
+    shizuku_ready = bool(shizuku.get("rish_ready") and shizuku.get("scrcpy_server_path"))
+    transport_ready = (shizuku_ready if rec == "shizuku" else adb_ready) and (len(missing_pkgs) == 0)
+
+    hints: List[str] = []
+    if missing_pkgs:
+        hints.append(f"Install missing Python packages ({', '.join(missing_pkgs)}): pip install -r requirements-android.txt")
+    if rec == "shizuku" and not shizuku.get("rish_ready"):
+        hints.append("Export rish & rish_shizuku.dex from Shizuku App into ~/.dsh/bin/")
+    elif rec == "adb" and not rep.devices:
+        hints.append("Connect Android device with USB debugging or adb connect <ip>:5555")
+    if not rep.scrcpy_server_path:
+        hints.append("Install scrcpy or set DT4V_SCRCPY_SERVER=/path/to/scrcpy-server")
+
+    out: dict[str, Any] = dict(rep.__dict__)
+    out["recommended_transport"] = rec
+    out["shizuku"] = shizuku
+    out["missing_packages"] = missing_pkgs
+    out["transport_ready"] = transport_ready
+    out["setup_hint"] = " | ".join(hints) if hints else "ready"
+    out["vlm_l15_configured"] = l15_ok
+    out["vlm_l2_configured"] = l2_ok
     if rep.devices:
         fg = AdbProtocolBridge(serial=rep.devices[0]).get_foreground_app()
         out["foreground_app"] = f"{fg.package}/{fg.activity}"
     print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0
+
+
+def _make_confirm_cb(confirm_sensitive: bool):
+    from src.engine import cli_confirm_callback
+    if confirm_sensitive:
+        return lambda _reason: True
+    return cli_confirm_callback
 
 
 def cmd_run_flow(
@@ -117,16 +147,18 @@ def cmd_run_flow(
     humanize: bool,
     transport: str,
     allow_mock_vlm: bool = False,
+    confirm_sensitive: bool = False,
 ) -> int:
+    from src.l0_bus.factory import create_l0_bus
+    from src.track_b.l1_utg import SQLiteUTG
+    from src.track_b.runner import TrackBRunner
+
     utg = SQLiteUTG(db_path)
+    cb = _make_confirm_cb(confirm_sensitive)
     try:
         if mock:
-            video = _MockVideoSource()
-            touch = _MockTouchBus(video)
-            proto = _MockProtocolBus()
-            runner = TrackBRunner(
-                video, touch, proto, utg, confirm_callback=cli_confirm_callback, humanize=False, allow_mock_vlm=True
-            )
+            video, touch, proto = _make_mock_bus()
+            runner = TrackBRunner(video, touch, proto, utg, confirm_callback=cb, humanize=False, allow_mock_vlm=True)
             runner.settle.settle_s = 0.0
             results = runner.run_flow(flow_path)
         else:
@@ -134,13 +166,7 @@ def cmd_run_flow(
             video.start()
             try:
                 runner = TrackBRunner(
-                    video,
-                    touch,
-                    proto,
-                    utg,
-                    confirm_callback=cli_confirm_callback,
-                    humanize=humanize,
-                    allow_mock_vlm=allow_mock_vlm,
+                    video, touch, proto, utg, confirm_callback=cb, humanize=humanize, allow_mock_vlm=allow_mock_vlm
                 )
                 results = runner.run_flow(flow_path)
             finally:
@@ -166,16 +192,18 @@ def cmd_do(
     humanize: bool,
     transport: str,
     allow_mock_vlm: bool = False,
+    confirm_sensitive: bool = False,
 ) -> int:
+    from src.l0_bus.factory import create_l0_bus
+    from src.track_b.l1_utg import SQLiteUTG
+    from src.track_b.runner import TrackBRunner
+
     utg = SQLiteUTG(db_path)
+    cb = _make_confirm_cb(confirm_sensitive)
     try:
         if mock:
-            video = _MockVideoSource()
-            touch = _MockTouchBus(video)
-            proto = _MockProtocolBus()
-            runner = TrackBRunner(
-                video, touch, proto, utg, confirm_callback=cli_confirm_callback, humanize=False, allow_mock_vlm=True
-            )
+            video, touch, proto = _make_mock_bus()
+            runner = TrackBRunner(video, touch, proto, utg, confirm_callback=cb, humanize=False, allow_mock_vlm=True)
             runner.settle.settle_s = 0.0
             results = runner.run_goal(goal, max_steps=max_steps)
         else:
@@ -183,13 +211,7 @@ def cmd_do(
             video.start()
             try:
                 runner = TrackBRunner(
-                    video,
-                    touch,
-                    proto,
-                    utg,
-                    confirm_callback=cli_confirm_callback,
-                    humanize=humanize,
-                    allow_mock_vlm=allow_mock_vlm,
+                    video, touch, proto, utg, confirm_callback=cb, humanize=humanize, allow_mock_vlm=allow_mock_vlm
                 )
                 results = runner.run_goal(goal, max_steps=max_steps)
             finally:
@@ -206,6 +228,21 @@ def cmd_do(
         utg.close()
 
 
+def _build_track_a_detector(template: Optional[str], onnx_model: Optional[str]):
+    import cv2
+    import numpy as np
+    from src.track_a.realtime_loop import OpenCVTemplateDetector, YoloV11OnnxDetector
+
+    if onnx_model:
+        return YoloV11OnnxDetector(onnx_model)
+    if template:
+        tmpl = cv2.imread(template)
+        if tmpl is None:
+            raise FileNotFoundError(f"Template not found: {template}")
+        return OpenCVTemplateDetector(tmpl)
+    return OpenCVTemplateDetector(np.zeros((40, 40, 3), dtype=np.uint8))
+
+
 def cmd_track_a(
     template: Optional[str],
     onnx_model: Optional[str],
@@ -217,22 +254,16 @@ def cmd_track_a(
     serial: Optional[str],
     transport: str,
 ) -> int:
+    from src.common.coords import NormBox
+    from src.guardrails.safety import SafetyGuard
+    from src.l0_bus.factory import create_l0_bus
+    from src.track_a.realtime_loop import RealtimePixelLoop
+
     roi = NormBox(*roi_vals)
-    if onnx_model:
-        detector = YoloV11OnnxDetector(onnx_model)
-    elif template:
-        tmpl = cv2.imread(template)
-        if tmpl is None:
-            raise FileNotFoundError(f"Template not found: {template}")
-        detector = OpenCVTemplateDetector(tmpl)
-    else:
-        # Synthetic self-test template for quick bench
-        synth = np.zeros((40, 40, 3), dtype=np.uint8)
-        detector = OpenCVTemplateDetector(synth)
+    detector = _build_track_a_detector(template, onnx_model)
 
     if mock:
-        video = _MockVideoSource()
-        touch = _MockTouchBus(video)
+        video, touch, _ = _make_mock_bus()
         loop = RealtimePixelLoop(video, touch, detector, roi=roi, target_hz=hz, cooldown_s=cooldown)
         stats = loop.run(max_cycles=cycles)
     else:
@@ -252,23 +283,43 @@ def cmd_track_a(
 
 
 def cmd_auto(
-    flow_path: Optional[str], cycles: int, mock: bool, serial: Optional[str], db_path: str, transport: str
+    flow_path: Optional[str],
+    template: Optional[str],
+    onnx_model: Optional[str],
+    roi_vals: list[float],
+    cycles: int,
+    mock: bool,
+    serial: Optional[str],
+    db_path: str,
+    transport: str,
 ) -> int:
+    from src.common.coords import NormBox
+    from src.common.types import TrackMode
+    from src.engine import DT4VEngine
+    from src.l0_bus.factory import create_l0_bus
+    from src.track_b.l1_utg import SQLiteUTG
+
     utg = SQLiteUTG(db_path)
+    detector = _build_track_a_detector(template, onnx_model) if (template or onnx_model) else None
+    roi = NormBox(*roi_vals)
     try:
         if mock:
-            video = _MockVideoSource()
-            touch = _MockTouchBus(video)
-            proto = _MockProtocolBus()
+            video, touch, proto = _make_mock_bus()
             eng = DT4VEngine(video, touch, proto, utg=utg, humanize=False)
             eng.track_b.settle.settle_s = 0.0
-            res = eng.run_auto(max_cycles=cycles, flow_path=flow_path, force_track=TrackMode.TRACK_B if flow_path else None)
+            res = eng.run_auto(
+                max_cycles=cycles,
+                track_a_detector=detector,
+                track_a_roi=roi,
+                flow_path=flow_path,
+                force_track=TrackMode.TRACK_B if flow_path else None,
+            )
         else:
             video, touch, proto, _ = create_l0_bus(transport=transport, serial=serial)
             video.start()
             try:
                 eng = DT4VEngine(video, touch, proto, utg=utg)
-                res = eng.run_auto(max_cycles=cycles, flow_path=flow_path)
+                res = eng.run_auto(max_cycles=cycles, track_a_detector=detector, track_a_roi=roi, flow_path=flow_path)
             finally:
                 video.stop()
         print(json.dumps(res, indent=2))
@@ -277,7 +328,10 @@ def cmd_auto(
         utg.close()
 
 
-def cmd_snapshot(out_path: str, serial: Optional[str], transport: str) -> int:
+def cmd_snapshot(out_path: str, serial: Optional[str], transport: str, preview_b64: bool = False) -> int:
+    import cv2
+    from src.l0_bus.factory import create_l0_bus
+
     video, _, _, _ = create_l0_bus(transport=transport, serial=serial, max_fps=30)
     video.start()
     try:
@@ -286,7 +340,17 @@ def cmd_snapshot(out_path: str, serial: Optional[str], transport: str) -> int:
             raise RuntimeError("Timed out waiting for live scrcpy frame.")
         os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
         cv2.imwrite(out_path, pkt.frame)
-        print(json.dumps({"saved": out_path, "shape": list(pkt.frame.shape), "seq": pkt.seq}))
+        out: dict[str, Any] = {"saved": out_path, "shape": list(pkt.frame.shape), "seq": pkt.seq}
+        if preview_b64:
+            h, w = pkt.frame.shape[:2]
+            scale = min(1.0, 360.0 / float(max(1, w)))
+            thumb = cv2.resize(pkt.frame, (max(1, int(w * scale)), max(1, int(h * scale))))
+            ok, buf = cv2.imencode(".jpg", thumb, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            if ok:
+                uri = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+                if len(uri) < 55_000:
+                    out["preview_data_uri"] = uri
+        print(json.dumps(out))
         return 0
     finally:
         video.stop()
@@ -306,6 +370,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_flow.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
     p_flow.add_argument("--mock", action="store_true", help="Run offline with synthetic mock L0 bus")
     p_flow.add_argument("--allow-mock-vlm", action="store_true", help="Allow mock VLM fallback on live device")
+    p_flow.add_argument("--confirm-sensitive", action="store_true", help="Pre-confirm sensitive/red-zone actions")
     p_flow.add_argument("--no-humanize", action="store_true", help="Disable humanize jitter")
 
     p_do = sub.add_parser("do", help="Execute a natural language goal on the device")
@@ -316,6 +381,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_do.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
     p_do.add_argument("--mock", action="store_true", help="Run offline with synthetic mock L0 bus")
     p_do.add_argument("--allow-mock-vlm", action="store_true", help="Allow mock VLM fallback on live device")
+    p_do.add_argument("--confirm-sensitive", action="store_true", help="Pre-confirm sensitive/red-zone actions")
     p_do.add_argument("--no-humanize", action="store_true", help="Disable humanize jitter")
 
     p_ta = sub.add_parser("track-a", help="Run Track A 20-30Hz real-time pixel loop")
@@ -331,6 +397,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     p_auto = sub.add_parser("auto", help="Run unified Dual-Track Arbitrator engine")
     p_auto.add_argument("--flow", default=None, help="Optional Track B YAML flow")
+    p_auto.add_argument("--template", default=None, help="Optional Track A template PNG")
+    p_auto.add_argument("--onnx", default=None, help="Optional Track A YOLOv11n ONNX model")
+    p_auto.add_argument("--roi", nargs=4, type=float, default=[0.0, 0.0, 1.0, 1.0], help="Track A ROI")
     p_auto.add_argument("--cycles", type=int, default=10, help="Max cycles")
     p_auto.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG path")
     p_auto.add_argument("--serial", default=None, help="ADB device serial")
@@ -341,13 +410,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_snap.add_argument("--out", default="snapshot.png", help="Output PNG path")
     p_snap.add_argument("--serial", default=None, help="ADB device serial")
     p_snap.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
+    p_snap.add_argument("--preview-b64", action="store_true", help="Include <55KB JPEG data URI preview")
 
     args = parser.parse_args(argv)
     if args.cmd == "probe":
         return cmd_probe()
     if args.cmd == "run-flow":
         return cmd_run_flow(
-            args.flow, args.db, args.mock, args.serial, not args.no_humanize, args.transport, args.allow_mock_vlm
+            args.flow,
+            args.db,
+            args.mock,
+            args.serial,
+            not args.no_humanize,
+            args.transport,
+            args.allow_mock_vlm,
+            args.confirm_sensitive,
         )
     if args.cmd == "do":
         return cmd_do(
@@ -359,15 +436,18 @@ def main(argv: Optional[list[str]] = None) -> int:
             not args.no_humanize,
             args.transport,
             args.allow_mock_vlm,
+            args.confirm_sensitive,
         )
     if args.cmd == "track-a":
         return cmd_track_a(
             args.template, args.onnx, args.roi, args.hz, args.cooldown, args.cycles, args.mock, args.serial, args.transport
         )
     if args.cmd == "auto":
-        return cmd_auto(args.flow, args.cycles, args.mock, args.serial, args.db, args.transport)
+        return cmd_auto(
+            args.flow, args.template, args.onnx, args.roi, args.cycles, args.mock, args.serial, args.db, args.transport
+        )
     if args.cmd == "snapshot":
-        return cmd_snapshot(args.out, args.serial, args.transport)
+        return cmd_snapshot(args.out, args.serial, args.transport, args.preview_b64)
     return 1
 
 
