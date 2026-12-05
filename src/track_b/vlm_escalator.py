@@ -1,0 +1,222 @@
+"""OpenAI-compatible L1.5/L2 VLM Escalator with zero-CoT JSON, 1/2 zoom-in, and Mock fallback."""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+from src.common.coords import (
+    NormPoint,
+    backproject_local_to_global,
+    compute_half_zoom_box,
+    crop_image_by_norm_box,
+    grid1000_to_norm,
+)
+from src.common.types import ActionSpec, ActionType
+
+
+SYSTEM_PROMPT_NO_COT = (
+    "You are a precise Android GUI grounding engine. "
+    "DO NOT output chain-of-thought, reasoning, or markdown. "
+    "Output ONLY one compact JSON object matching: "
+    '{"action":"tap|swipe|back|input|done","xy":[0..1000,0..1000],"conf":0.0..1.0} '
+    '(optional "xy2":[0..1000,0..1000] for swipe, optional "text":"..." for input)'
+)
+
+
+@dataclass
+class VLMResponse:
+    action: ActionType
+    point: NormPoint
+    conf: float
+    raw_text: str = ""
+    zoom_refined: bool = False
+    tier: str = "mock"
+
+
+def encode_png_base64(image_bgr: np.ndarray) -> str:
+    ok, buf = cv2.imencode(".png", image_bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    if not ok:
+        raise RuntimeError("Failed to encode lossless PNG.")
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def parse_vlm_action_details(text: str) -> Dict[str, Any]:
+    raw = text.strip()
+    m = re.search(r"\{.*\}", raw, re.DOTALL)
+    if not m:
+        raise ValueError(f"No JSON object found in VLM output: {raw[:120]}")
+    data = json.loads(m.group(0))
+    act_str = str(data.get("action", "tap")).lower().strip()
+    act_map = {
+        "tap": ActionType.TAP,
+        "swipe": ActionType.SWIPE,
+        "back": ActionType.BACK,
+        "input": ActionType.INPUT,
+        "done": ActionType.DONE,
+    }
+    if act_str not in act_map:
+        raise ValueError(f"Unsupported action: {act_str}")
+    xy = data.get("xy", [500, 500])
+    if not isinstance(xy, (list, tuple)) or len(xy) < 2:
+        raise ValueError(f"Invalid xy field: {xy}")
+    pt = grid1000_to_norm((float(xy[0]), float(xy[1])))
+    conf = max(0.0, min(1.0, float(data.get("conf", 0.5))))
+    xy2 = data.get("xy2")
+    end_pt = grid1000_to_norm((float(xy2[0]), float(xy2[1]))) if isinstance(xy2, (list, tuple)) and len(xy2) >= 2 else None
+    input_text = str(data.get("text", ""))
+    return {
+        "action": act_map[act_str],
+        "point": pt,
+        "end_point": end_pt,
+        "text": input_text,
+        "conf": conf,
+    }
+
+
+def parse_compact_vlm_json(text: str) -> Tuple[ActionType, NormPoint, float]:
+    details = parse_vlm_action_details(text)
+    return details["action"], details["point"], details["conf"]
+
+
+class MockVLMBackend:
+    """Deterministic/scriptable mock VLM backend when API env vars are not configured."""
+
+    def __init__(self, handler: Optional[Callable[[str, np.ndarray, bool], str]] = None) -> None:
+        self.handler = handler
+        self.calls: List[Dict[str, Any]] = []
+
+    def complete(self, messages: List[Dict[str, Any]], image_bgr: np.ndarray, is_zoom: bool) -> str:
+        self.calls.append({"messages": messages, "shape": image_bgr.shape, "is_zoom": is_zoom})
+        if self.handler is not None:
+            prompt_text = str(messages[-1].get("content", ""))
+            return self.handler(prompt_text, image_bgr, is_zoom)
+        if is_zoom:
+            return '{"action":"tap","xy":[500,500],"conf":0.95}'
+        return '{"action":"tap","xy":[500,500],"conf":0.85}'
+
+
+class OpenAICompatBackend:
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 20.0) -> None:
+        from openai import OpenAI
+
+        self.client = OpenAI(base_url=base_url, api_key=api_key or "EMPTY", timeout=timeout)
+        self.model = model
+
+    def complete(self, messages: List[Dict[str, Any]], image_bgr: np.ndarray, is_zoom: bool) -> str:
+        del image_bgr, is_zoom  # Already embedded in messages[ -1 ]
+        resp = self.client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            temperature=0.0,
+            max_tokens=96,
+        )
+        return resp.choices[0].message.content or ""
+
+
+class VLMEscalator:
+    """L1.5 (local) -> L2 (cloud) VLM grounding with 1/2 zoom-in & zero image stacking."""
+
+    def __init__(
+        self,
+        l15_backend: Optional[Any] = None,
+        l2_backend: Optional[Any] = None,
+        zoom_conf_threshold: float = 0.75,
+    ) -> None:
+        self.zoom_conf_threshold = zoom_conf_threshold
+        self.history_summaries: List[str] = []
+
+        self.l15_backend = l15_backend or self._build_env_backend("DT4V_L15")
+        self.l2_backend = l2_backend or self._build_env_backend("DT4V_L2")
+
+    @property
+    def is_l15_configured(self) -> bool:
+        return not isinstance(self.l15_backend, MockVLMBackend)
+
+    @property
+    def is_l2_configured(self) -> bool:
+        return not isinstance(self.l2_backend, MockVLMBackend)
+
+    @staticmethod
+    def _build_env_backend(prefix: str) -> Any:
+        base_url = os.environ.get(f"{prefix}_BASE_URL", "").strip()
+        api_key = os.environ.get(f"{prefix}_API_KEY", "").strip()
+        model = os.environ.get(f"{prefix}_MODEL", "").strip()
+        if base_url and model:
+            return OpenAICompatBackend(base_url=base_url, api_key=api_key, model=model)
+        return MockVLMBackend()
+
+    def build_messages(
+        self,
+        task_prompt: str,
+        image_bgr: np.ndarray,
+        blacklisted_points: Optional[List[NormPoint]] = None,
+        is_zoom: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Build messages with text-only history + single lossless current frame (no image stacking)."""
+        msgs: List[Dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT_NO_COT}]
+        if self.history_summaries:
+            hist_text = "Recent actions (text only):\n" + "\n".join(self.history_summaries[-5:])
+            msgs.append({"role": "user", "content": hist_text})
+
+        bl_note = ""
+        if blacklisted_points:
+            coords = [pt.to_grid1000() for pt in blacklisted_points]
+            bl_note = f" Avoid blacklisted [0..1000] points: {coords}."
+
+        zoom_note = " [1/2 ZOOMED CROP: locate exact center inside this crop]" if is_zoom else ""
+        b64 = encode_png_base64(image_bgr)
+        msgs.append(
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"Goal: {task_prompt}.{bl_note}{zoom_note}"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                ],
+            }
+        )
+        return msgs
+
+    def ground(
+        self,
+        task_prompt: str,
+        frame_bgr: np.ndarray,
+        tier: str = "l15",
+        blacklisted_points: Optional[List[NormPoint]] = None,
+    ) -> ActionSpec:
+        backend = self.l15_backend if tier == "l15" else self.l2_backend
+        msgs = self.build_messages(task_prompt, frame_bgr, blacklisted_points=blacklisted_points, is_zoom=False)
+        raw = backend.complete(msgs, frame_bgr, False)
+        details = parse_vlm_action_details(raw)
+        action, pt, conf = details["action"], details["point"], details["conf"]
+        end_pt, input_text = details["end_point"], details["text"]
+        zoom_refined = False
+
+        # Secondary 1/2 zoom-in refinement when confidence < 0.75
+        if conf < self.zoom_conf_threshold and action in (ActionType.TAP, ActionType.SWIPE):
+            zoom_box = compute_half_zoom_box(pt)
+            crop_bgr, actual_box = crop_image_by_norm_box(frame_bgr, zoom_box)
+            zoom_msgs = self.build_messages(task_prompt, crop_bgr, blacklisted_points=None, is_zoom=True)
+            raw_zoom = backend.complete(zoom_msgs, crop_bgr, True)
+            _, local_pt, zoom_conf = parse_compact_vlm_json(raw_zoom)
+            pt = backproject_local_to_global(local_pt, actual_box)
+            conf = max(conf, zoom_conf)
+            zoom_refined = True
+
+        self.history_summaries.append(f"{tier}:{action.value}@{pt.to_grid1000()}(conf={conf:.2f})")
+        return ActionSpec(
+            action=action,
+            point=pt,
+            end_point=end_pt,
+            text=input_text,
+            conf=conf,
+            source_layer=tier,
+            reason=task_prompt,
+            meta={"zoom_refined": zoom_refined},
+        )

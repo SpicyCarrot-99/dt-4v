@@ -1,0 +1,64 @@
+{
+  "name": "local-dt4v",
+  "version": "0.1.0",
+  "description": "dsh-go native plugin to control Android devices via DT-4V (probe, run YAML flows, snapshot, benchmark).",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "lib/index.js",
+  "keywords": [
+    "dsh",
+    "dsh-go",
+    "dt-4v",
+    "android",
+    "scrcpy",
+    "plugin"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+  },
+  "dshGo": {
+    "v": 1,
+    "title": {
+      "zh": "DT-4V 控机",
+      "en": "DT-4V"
+    },
+    "icon": "phone",
+    "wants": [
+      "draft"
+    ],
+    "contributes": {
+      "composer.actions": [
+        {
+          "id": "dt4v-open",
+          "label": {
+            "zh": "DT-4V 控机",
+            "en": "DT-4V"
+          },
+          "icon": "phone"
+        }
+      ],
+      "panels": [
+        {
+          "id": "dt4v-panel",
+          "title": {
+            "zh": "DT-4V 视觉操控",
+            "en": "DT-4V Control"
+          },
+          "icon": "phone",
+          "placement": [
+            "session.tab",
+            "features",
+            "chat.panel"
+          ],
+          "presentation": "sheet"
+        }
+      ]
+    }
+  }
+}

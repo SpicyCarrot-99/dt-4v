@@ -1,0 +1,301 @@
+"""Track B Runner: Intent Shortcut -> L1 UTG/ROI Reflex -> L1.5 Local VLM -> L2 Cloud VLM."""
+from __future__ import annotations
+
+import time
+from typing import Callable, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from src.common.coords import NormBox, NormPoint
+from src.common.imaging import compute_phash64, hamming_distance
+from src.common.types import ActionSpec, ActionType, ExecutionStepResult, ForegroundApp
+from src.guardrails.anti_oscillation import AntiOscillationGuard
+from src.guardrails.safety import SafetyGuard
+from src.l0_bus.interfaces import ProtocolBus, TouchBus, VideoSource
+from src.track_b.l1_utg import LocalROIAnchorMatcher, SQLiteUTG, load_flow_yaml
+from src.track_b.settle_detector import SettleDetector
+from src.track_b.vlm_escalator import VLMEscalator
+
+
+class TrackBRunner:
+    """Event-driven Track B scheduler with automatic UTG write-back on L1.5/L2/ROI recovery."""
+
+    def __init__(
+        self,
+        video_source: VideoSource,
+        touch_bus: TouchBus,
+        protocol_bus: ProtocolBus,
+        utg: SQLiteUTG,
+        vlm: Optional[VLMEscalator] = None,
+        settle_detector: Optional[SettleDetector] = None,
+        roi_matcher: Optional[LocalROIAnchorMatcher] = None,
+        safety_guard: Optional[SafetyGuard] = None,
+        anti_oscillation: Optional[AntiOscillationGuard] = None,
+        confirm_callback: Optional[Callable[[str], bool]] = None,
+        humanize: bool = True,
+        post_verify_timeout_s: float = 0.9,
+    ) -> None:
+        self.video = video_source
+        self.touch = touch_bus
+        self.proto = protocol_bus
+        self.utg = utg
+        self.vlm = vlm or VLMEscalator()
+        self.settle = settle_detector or SettleDetector()
+        self.roi_matcher = roi_matcher or LocalROIAnchorMatcher()
+        self.safety = safety_guard or SafetyGuard()
+        self.anti_osc = anti_oscillation or AntiOscillationGuard()
+        self.confirm_callback = confirm_callback
+        self.humanize = humanize
+        self.post_verify_timeout_s = post_verify_timeout_s
+
+    def _wait_settled_frame(
+        self,
+        min_seq: int = 0,
+        reset_detector: bool = True,
+        timeout_s: float = 1.5,
+    ) -> Tuple[np.ndarray, int]:
+        if reset_detector:
+            self.settle.reset()
+        deadline = time.perf_counter() + timeout_s
+        last_seq = min_seq
+        latest_frame: Optional[np.ndarray] = None
+        while time.perf_counter() < deadline:
+            pkt = self.video.wait_for_frame(after_seq=last_seq, timeout=0.05)
+            if pkt is not None:
+                last_seq = pkt.seq
+                latest_frame = pkt.frame
+                res = self.settle.feed(pkt.frame, timestamp=pkt.timestamp)
+                if res.settled and res.frame is not None:
+                    return res.frame, pkt.seq
+        if latest_frame is not None:
+            return latest_frame, last_seq
+        pkt = self.video.get_latest_frame()
+        if pkt is None:
+            raise RuntimeError("No video frame available from L0 VideoSource.")
+        return pkt.frame, pkt.seq
+
+    def _execute_action(self, spec: ActionSpec) -> None:
+        if spec.action == ActionType.TAP and spec.point is not None:
+            self.touch.tap(spec.point, humanize=self.humanize)
+        elif spec.action == ActionType.SWIPE and spec.point is not None:
+            end_pt = spec.end_point or NormPoint(spec.point.x, max(0.0, spec.point.y - 0.3))
+            self.touch.swipe(spec.point, end_pt, humanize=self.humanize)
+        elif spec.action == ActionType.BACK:
+            self.touch.press_back()
+        elif spec.action == ActionType.INPUT:
+            self.touch.inject_text(spec.text)
+
+    def _select_action(
+        self,
+        frame: np.ndarray,
+        fg: ForegroundApp,
+        before_phash: int,
+        intent_key: str,
+        prompt: str,
+        anchor_roi: Optional[NormBox],
+        anchor_texts: Sequence[str],
+        explicit_action: Optional[str],
+        force_tier: Optional[str],
+    ) -> Tuple[ActionSpec, str]:
+        blacklisted = self.anti_osc.get_blacklisted_norm_points(before_phash)
+        if explicit_action == "back" and force_tier is None:
+            return ActionSpec(action=ActionType.BACK, conf=1.0, source_layer="l1_rule", reason=prompt), "l1_rule"
+
+        if explicit_action == "swipe" and force_tier is None:
+            start_pt = anchor_roi.center if anchor_roi else NormPoint(0.5, 0.72)
+            end_pt = NormPoint(start_pt.x, max(0.15, start_pt.y - 0.38))
+            return (
+                ActionSpec(
+                    action=ActionType.SWIPE,
+                    point=start_pt,
+                    end_point=end_pt,
+                    conf=1.0,
+                    source_layer="l1_rule",
+                    reason=prompt,
+                ),
+                "l1_rule",
+            )
+
+        # Layer 1a: UTG Reflex
+        if force_tier is None:
+            matched = self.utg.match_state(fg.package, fg.activity, before_phash)
+            if matched is not None:
+                state_id, _ = matched
+                edge = self.utg.lookup_edge(state_id, intent_key)
+                if edge is not None and edge.norm_xy is not None:
+                    if not self.anti_osc.is_blacklisted(before_phash, edge.norm_xy):
+                        pt = edge.norm_xy
+                        if edge.anchor_roi is not None and (anchor_texts or edge.anchor_text):
+                            targets = list(anchor_texts) if anchor_texts else [edge.anchor_text]
+                            ocr_pt = self.roi_matcher.match_text_in_roi(frame, edge.anchor_roi, targets)
+                            if ocr_pt is not None:
+                                pt = ocr_pt
+                        return (
+                            ActionSpec(
+                                action=ActionType(edge.action),
+                                point=pt,
+                                conf=edge.confidence,
+                                source_layer="l1_utg",
+                                roi=edge.anchor_roi,
+                            ),
+                            "l1_utg",
+                        )
+
+        # Layer 1b: Cold-start Local ROI OCR Anchor (never full-screen)
+        if force_tier is None and anchor_roi is not None and anchor_texts:
+            ocr_pt = self.roi_matcher.match_text_in_roi(frame, anchor_roi, list(anchor_texts))
+            if ocr_pt is not None and not self.anti_osc.is_blacklisted(before_phash, ocr_pt):
+                return (
+                    ActionSpec(
+                        action=ActionType.TAP,
+                        point=ocr_pt,
+                        conf=0.92,
+                        source_layer="l1_roi_anchor",
+                        roi=anchor_roi,
+                        reason=prompt,
+                    ),
+                    "l1_roi_anchor",
+                )
+
+        # Layer 1.5: Local VLM
+        if force_tier in (None, "l15"):
+            cand = self.vlm.ground(prompt, frame, tier="l15", blacklisted_points=blacklisted)
+            if cand.point is None or not self.anti_osc.is_blacklisted(before_phash, cand.point):
+                if cand.conf >= 0.70 or force_tier == "l15":
+                    return cand, "l15"
+
+        # Layer 2: Cloud VLM Fallback
+        cand2 = self.vlm.ground(prompt, frame, tier="l2", blacklisted_points=blacklisted)
+        return cand2, "l2"
+
+    def run_step(
+        self,
+        intent_key: str,
+        prompt: str,
+        anchor_roi: Optional[NormBox] = None,
+        anchor_text: str = "",
+        anchor_texts: Optional[Sequence[str]] = None,
+        explicit_action: Optional[str] = None,
+        force_tier: Optional[str] = None,
+        max_recovery_attempts: int = 1,
+    ) -> ExecutionStepResult:
+        t0 = time.perf_counter()
+        texts = [t for t in (anchor_texts or ([anchor_text] if anchor_text else [])) if str(t).strip()]
+        anchor_text_joined = "|".join(texts)
+
+        frame, pre_seq = self._wait_settled_frame(min_seq=0, reset_detector=True)
+        violation = self.safety.check_frame(frame)
+        if violation is not None:
+            return ExecutionStepResult(success=False, blocked_reason=violation.reason)
+
+        fg: ForegroundApp = self.proto.get_foreground_app()
+        before_phash = compute_phash64(frame)
+        tier_override = force_tier
+        escalated = False
+
+        for attempt in range(max_recovery_attempts + 1):
+            spec, layer_used = self._select_action(
+                frame=frame,
+                fg=fg,
+                before_phash=before_phash,
+                intent_key=intent_key,
+                prompt=prompt,
+                anchor_roi=anchor_roi,
+                anchor_texts=texts,
+                explicit_action=explicit_action,
+                force_tier=tier_override,
+            )
+
+            allowed, act_violation = self.safety.check_action(
+                fg,
+                action_desc=f"{intent_key} {prompt}",
+                ocr_text=anchor_text_joined,
+                confirm_callback=self.confirm_callback,
+            )
+            if not allowed and act_violation is not None:
+                return ExecutionStepResult(
+                    success=False,
+                    action_spec=spec,
+                    before_phash=before_phash,
+                    layer_used=layer_used,
+                    blocked_reason=act_violation.reason,
+                )
+
+            self._execute_action(spec)
+
+            # Post-action verification: wait strictly for a newer frame (seq > pre_seq)
+            after_frame, pre_seq = self._wait_settled_frame(
+                min_seq=pre_seq,
+                reset_detector=True,
+                timeout_s=self.post_verify_timeout_s,
+            )
+            after_phash = compute_phash64(after_frame)
+            after_fg = self.proto.get_foreground_app()
+            state_changed = (hamming_distance(before_phash, after_phash) > 4) or (after_fg != fg)
+
+            alert = None
+            if spec.point is not None:
+                alert = self.anti_osc.record(
+                    before_phash,
+                    after_phash,
+                    spec.point,
+                    is_recovery=(layer_used in ("l15", "l2")),
+                )
+
+            # Write back new UTG state & edge on verified success
+            if state_changed and layer_used in ("l1_roi_anchor", "l15", "l2") and spec.point is not None:
+                src_id = self.utg.upsert_state(fg.package, fg.activity, before_phash)
+                dst_id = self.utg.upsert_state(after_fg.package, after_fg.activity, after_phash)
+                self.utg.upsert_edge(
+                    src_state_id=src_id,
+                    intent_key=intent_key,
+                    action=spec.action.value,
+                    norm_xy=spec.point,
+                    anchor_roi=anchor_roi,
+                    anchor_text=anchor_text_joined,
+                    dst_state_id=dst_id,
+                    confidence=spec.conf,
+                )
+
+            if state_changed or attempt >= max_recovery_attempts:
+                return ExecutionStepResult(
+                    success=state_changed,
+                    action_spec=spec,
+                    before_phash=before_phash,
+                    after_phash=after_phash,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    layer_used=layer_used,
+                    escalated=escalated or (alert is not None),
+                )
+
+            # Auto-escalate on no-change / oscillation
+            escalated = True
+            frame = after_frame
+            fg = after_fg
+            before_phash = after_phash
+            tier_override = "l2" if layer_used in ("l15", "l2") else "l15"
+
+        return ExecutionStepResult(success=False, latency_ms=(time.perf_counter() - t0) * 1000.0)
+
+    def run_flow(self, yaml_path: str) -> List[ExecutionStepResult]:
+        flow = load_flow_yaml(yaml_path)
+        intent_uri = str(flow.get("intent", "")).strip()
+        if intent_uri:
+            self.proto.launch_intent(intent_uri)
+
+        results: List[ExecutionStepResult] = []
+        for step in flow.get("steps", []):
+            roi_raw = step.get("roi")
+            roi = NormBox(*roi_raw) if roi_raw else None
+            res = self.run_step(
+                intent_key=str(step.get("id", step.get("prompt", "step"))),
+                prompt=str(step.get("prompt", "")),
+                anchor_roi=roi,
+                anchor_text=str(step.get("anchor_text", "")),
+                anchor_texts=step.get("anchor_texts"),
+                explicit_action=step.get("action"),
+            )
+            results.append(res)
+            if res.blocked_reason:
+                break
+        return results

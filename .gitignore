@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.db
+.pytest_cache/
+.review/
+.env
+dsh-go-plugin/state/
+roi_template.png
+snapshot.png

@@ -1,0 +1,22 @@
+name: demo_settings_5step
+description: Safe, reversible 5-step Android Settings navigation demo (Intent shortcut + bilingual ROI anchors)
+intent: android.settings.SETTINGS
+steps:
+  - id: open_display_settings
+    prompt: Tap Display settings ("显示与亮度" / "显示" / "Display")
+    roi: [0.04, 0.25, 0.96, 0.85]
+    anchor_texts: ["显示与亮度", "显示", "Display"]
+  - id: scroll_display_page
+    action: swipe
+    prompt: Scroll down on Display settings page
+    roi: [0.20, 0.30, 0.80, 0.80]
+  - id: back_from_display
+    action: back
+    prompt: Navigate back to Settings home
+  - id: open_sound_settings
+    prompt: Tap Sound settings ("声音与触感" / "声音与振动" / "Sound")
+    roi: [0.04, 0.25, 0.96, 0.85]
+    anchor_texts: ["声音与触感", "声音与振动", "声音", "Sound"]
+  - id: back_from_sound
+    action: back
+    prompt: Navigate back to Settings home
