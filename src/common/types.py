@@ -63,6 +63,7 @@ class ExecutionStepResult:
     layer_used: str = ""
     escalated: bool = False
     blocked_reason: str = ""
+    shell_overhead_ms: float = 0.0
 
 
 @dataclass

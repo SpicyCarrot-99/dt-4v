@@ -12,6 +12,7 @@ from src.common.types import ActionSpec, ActionType, ExecutionStepResult, Foregr
 from src.guardrails.anti_oscillation import AntiOscillationGuard
 from src.guardrails.safety import SafetyGuard
 from src.l0_bus.interfaces import ProtocolBus, TouchBus, VideoSource
+from src.shell.controller import ShellController
 from src.track_b.l1_utg import LocalROIAnchorMatcher, SQLiteUTG, load_flow_yaml
 from src.track_b.settle_detector import SettleDetector
 from src.track_b.vlm_escalator import VLMEscalator
@@ -35,6 +36,10 @@ class TrackBRunner:
         humanize: bool = True,
         post_verify_timeout_s: float = 0.9,
         allow_mock_vlm: bool = True,
+        shell: Optional[ShellController] = None,
+        device_id: str = "default",
+        enable_shell: bool = True,
+        app_version_provider: Optional[Callable[[str], str]] = None,
     ) -> None:
         self.video = video_source
         self.touch = touch_bus
@@ -49,6 +54,11 @@ class TrackBRunner:
         self.humanize = humanize
         self.post_verify_timeout_s = post_verify_timeout_s
         self.allow_mock_vlm = allow_mock_vlm
+        self.device_id = device_id
+        self.app_version_provider = app_version_provider
+        self.shell: Optional[ShellController] = (
+            shell if shell is not None else (ShellController(conn=self.utg.conn) if enable_shell else None)
+        )
 
     def _wait_settled_frame(
         self,
@@ -99,8 +109,11 @@ class TrackBRunner:
         explicit_action: Optional[str],
         explicit_text: str,
         force_tier: Optional[str],
+        extra_blacklisted: Optional[Sequence[NormPoint]] = None,
     ) -> Tuple[ActionSpec, str]:
         blacklisted = self.anti_osc.get_blacklisted_norm_points(before_phash)
+        if extra_blacklisted:
+            blacklisted = list(blacklisted) + list(extra_blacklisted)
         if explicit_action == "back" and force_tier is None:
             return ActionSpec(action=ActionType.BACK, conf=1.0, source_layer="l1_rule", reason=prompt), "l1_rule"
 
@@ -214,8 +227,16 @@ class TrackBRunner:
         before_phash = compute_phash64(frame)
         tier_override = force_tier
         escalated = False
+        total_shell_ms = 0.0
+        prev_failed_tap = None
 
         for attempt in range(max_recovery_attempts + 1):
+            app_ver = self.app_version_provider(fg.package) if self.app_version_provider else ""
+            shell_ctx = None
+            if self.shell is not None:
+                shell_ctx = self.shell.prepare_step(frame, fg, device_id=self.device_id, app_version=app_ver)
+                total_shell_ms += shell_ctx.overhead_ms
+
             try:
                 spec, layer_used = self._select_action(
                     frame=frame,
@@ -228,9 +249,22 @@ class TrackBRunner:
                     explicit_action=explicit_action,
                     explicit_text=explicit_text,
                     force_tier=tier_override,
+                    extra_blacklisted=shell_ctx.avoid_points if shell_ctx is not None else None,
                 )
             except Exception as exc:
-                return ExecutionStepResult(success=False, before_phash=before_phash, blocked_reason=str(exc))
+                return ExecutionStepResult(
+                    success=False,
+                    before_phash=before_phash,
+                    blocked_reason=str(exc),
+                    shell_overhead_ms=total_shell_ms,
+                )
+
+            raw_pt = spec.point
+            tap_tr = None
+            if self.shell is not None and shell_ctx is not None and spec.action == ActionType.TAP and spec.point is not None:
+                tap_tr = self.shell.transform_tap(spec.point, layer_used, shell_ctx)
+                spec.point = tap_tr.exec_point
+                total_shell_ms += tap_tr.overhead_ms
 
             allowed, act_violation = self.safety.check_action(
                 fg,
@@ -271,6 +305,24 @@ class TrackBRunner:
                 f"changed={state_changed},pkg={after_fg.package}" + (f",alert={alert.code}" if alert else "")
             )
 
+            if self.shell is not None and shell_ctx is not None and spec.action == ActionType.TAP and spec.point is not None:
+                _, post_ms = self.shell.record_step_outcome(
+                    spec.point,
+                    success=state_changed,
+                    ctx=shell_ctx,
+                    prev_failed_attempt=prev_failed_tap if state_changed else None,
+                    alert_present=(alert is not None),
+                )
+                total_shell_ms += post_ms
+                if not state_changed and raw_pt is not None:
+                    prev_failed_tap = {
+                        "raw_point": raw_pt,
+                        "layer": layer_used,
+                        "package": fg.package,
+                        "orientation_bucket": shell_ctx.orientation_bucket,
+                        "grid_adjusted": tap_tr.grid_adjusted if tap_tr is not None else False,
+                    }
+
             # Write back new UTG state & edge on verified success
             if state_changed and layer_used in ("l1_roi_anchor", "l15", "l2") and spec.point is not None:
                 src_id = self.utg.upsert_state(fg.package, fg.activity, before_phash)
@@ -295,6 +347,7 @@ class TrackBRunner:
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
                     layer_used=layer_used,
                     escalated=escalated or (alert is not None),
+                    shell_overhead_ms=total_shell_ms,
                 )
 
             # Auto-escalate on no-change / oscillation
