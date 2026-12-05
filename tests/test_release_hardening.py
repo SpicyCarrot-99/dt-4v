@@ -1,7 +1,9 @@
 import os
+import shutil
 import tempfile
 import av
 import numpy as np
+import pytest
 
 from src.common.env import load_dotenv_file
 from src.l0_bus.scrcpy_pipe import H264StreamDecoder, detect_scrcpy_server_version
@@ -32,6 +34,8 @@ def test_detect_scrcpy_server_version(monkeypatch) -> None:
 
 
 def test_h264_ffmpeg_fallback_decoder() -> None:
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg binary not in PATH")
     enc = av.CodecContext.create("libx264", "w")
     enc.width, enc.height = 160, 320
     enc.pix_fmt = "yuv420p"
@@ -53,6 +57,12 @@ def test_h264_ffmpeg_fallback_decoder() -> None:
             assert bgr.shape == (320, 160, 3)
     finally:
         dec.close()
+
+
+def test_h264_ffmpeg_missing_raises_runtime_error(monkeypatch) -> None:
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    with pytest.raises(RuntimeError, match="ffmpeg"):
+        H264StreamDecoder(preferred_backend="ffmpeg")
 
 
 def test_runner_blocks_mock_vlm_on_live_when_unconfigured_and_runs_goal() -> None:
