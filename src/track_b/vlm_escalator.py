@@ -18,6 +18,7 @@ from src.common.coords import (
     crop_image_by_norm_box,
     grid1000_to_norm,
 )
+from src.common.env import is_vlm_env_configured
 from src.common.types import ActionSpec, ActionType
 
 
@@ -146,12 +147,12 @@ class VLMEscalator:
 
     @staticmethod
     def _build_env_backend(prefix: str) -> Any:
+        if not is_vlm_env_configured(prefix):
+            return MockVLMBackend()
         base_url = os.environ.get(f"{prefix}_BASE_URL", "").strip()
         api_key = os.environ.get(f"{prefix}_API_KEY", "").strip()
         model = os.environ.get(f"{prefix}_MODEL", "").strip()
-        if base_url and model:
-            return OpenAICompatBackend(base_url=base_url, api_key=api_key, model=model)
-        return MockVLMBackend()
+        return OpenAICompatBackend(base_url=base_url, api_key=api_key, model=model)
 
     def build_messages(
         self,

@@ -12,12 +12,17 @@ from src.common.coords import NormPoint
 
 def test_resolve_transport_auto_pc_vs_android(monkeypatch) -> None:
     monkeypatch.setattr(factory, "is_android_host", lambda: False)
+    monkeypatch.setattr(factory, "is_app_process_accessible", lambda: False)
     monkeypatch.setattr(factory, "find_rish_executable", lambda: "")
     assert factory.resolve_transport("auto") == "adb"
 
     monkeypatch.setattr(factory, "is_android_host", lambda: True)
+    monkeypatch.setattr(factory, "is_app_process_accessible", lambda: True)
     monkeypatch.setattr(factory, "find_rish_executable", lambda: "/data/local/tmp/rish")
     assert factory.resolve_transport("auto") == "shizuku"
+
+    monkeypatch.setattr(factory, "is_app_process_accessible", lambda: False)
+    assert factory.resolve_transport("auto") == "adb"
     assert factory.resolve_transport("adb") == "adb"
 
 

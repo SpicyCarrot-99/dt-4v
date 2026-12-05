@@ -5,12 +5,13 @@ from typing import Optional, Tuple
 
 from src.l0_bus.interfaces import ProtocolBus, TouchBus, VideoSource
 from src.l0_bus.protocol_bridge import AdbProtocolBridge
-from src.l0_bus.scrcpy_pipe import ScrcpyVideoPipe
+from src.l0_bus.scrcpy_pipe import ScrcpyVideoPipe, list_online_adb_devices
 from src.l0_bus.shizuku_bus import (
     ShizukuProtocolBridge,
     ShizukuScrcpyPipe,
     find_rish_executable,
     is_android_host,
+    is_app_process_accessible,
 )
 from src.l0_bus.touch_injector import ScrcpyTouchInjector
 
@@ -19,7 +20,7 @@ def resolve_transport(mode: str = "auto") -> str:
     m = (mode or "auto").strip().lower()
     if m in ("adb", "shizuku"):
         return m
-    if is_android_host() and find_rish_executable():
+    if is_android_host() and is_app_process_accessible() and find_rish_executable():
         return "shizuku"
     return "adb"
 
@@ -35,6 +36,10 @@ def create_l0_bus(
         video: VideoSource = ShizukuScrcpyPipe(max_size=max_size, max_fps=max_fps)
         proto: ProtocolBus = ShizukuProtocolBridge()
     else:
+        if serial is None:
+            online = list_online_adb_devices()
+            if online:
+                serial = online[0]
         video = ScrcpyVideoPipe(serial=serial, max_size=max_size, max_fps=max_fps)
         proto = AdbProtocolBridge(serial=serial)
 

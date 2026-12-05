@@ -29,11 +29,24 @@ Copy-Item .env.example .env
 .\.venv\Scripts\python.exe -m src.cli run-flow flows\demo_settings.yaml
 ```
 
-## 手机端脱机模式（Shizuku，无需电脑）
-1. 在手机 Shizuku App 通过无线调试启动服务，点「在终端应用中使用 → 导出文件」，将 `rish` 与 `rish_shizuku.dex` 放到 `$PREFIX/bin/` 或 `~/.dsh/bin/` 并 `chmod +x rish`。
+## 手机端脱机模式（免电脑：DSH proot Ubuntu / Termux）
+
+### 方式 A：DSH proot Ubuntu（推荐：一键装机 + 无线调试回环 ADB）
+DSH proot 容器内无法直接访问 `/system/bin/app_process`，请使用本机无线调试回环 ADB：
+1. 在 DSH 终端运行一键装机（自动安装 `adb`/`ffmpeg`、下载 `scrcpy-server`、生成 `.env` 模板）：
+   ```bash
+   bash scripts/setup_android_dsh.sh
+   ```
+2. 手机连接 **Wi-Fi**，开启「开发者选项 → 无线调试」（小米/HyperOS 同步开启 **「USB 调试（安全设置）」**），与 DSH 分屏：
+   - 首次配对（仅一次，用「使用配对码配对设备」弹窗内的配对端口）：`adb pair 127.0.0.1:<配对端口> <6位配对码>`
+   - 建立连接（用「无线调试」主界面的连接端口，与配对端口不同）：`adb connect 127.0.0.1:<连接端口>`
+3. 编辑 `.env` 取消注释并填入 `DT4V_L2_*` API Key，运行 `.venv/bin/python -m src.cli probe` 确认 `transport_ready: true`。
+
+### 方式 B：Termux（Shizuku `rish`）
+1. 在手机 Shizuku App 通过无线调试启动服务，点「在终端应用中使用 → 导出文件」，将 `rish` 与 `rish_shizuku.dex` 放到 `$PREFIX/bin/` 并 `chmod +x rish`。
 2. 在 Termux 安装基础依赖并运行自检：
    ```bash
-   pkg install python python-numpy opencv-python ffmpeg -y
+   pkg install python python-numpy opencv-python ffmpeg android-tools -y
    pip install -r requirements-android.txt
    sh scripts/setup_shizuku_android.sh
    ```

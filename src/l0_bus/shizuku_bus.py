@@ -40,6 +40,11 @@ def _rish_env() -> Dict[str, str]:
     return env
 
 
+def is_app_process_accessible() -> bool:
+    """Return True when Android /system/bin/app_process is directly accessible (Termux/native)."""
+    return os.path.exists("/system/bin/app_process")
+
+
 def is_android_host() -> bool:
     """Detect whether DT-4V is running directly on an Android device (Termux / DSH)."""
     return (
@@ -80,6 +85,7 @@ def probe_shizuku_environment() -> Dict[str, Any]:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=_rish_env(),
                 timeout=3.0,
             )
             uid_info = (proc.stdout or proc.stderr or "").strip()
@@ -96,6 +102,7 @@ def probe_shizuku_environment() -> Dict[str, Any]:
 
     return {
         "on_android": on_android,
+        "app_process_accessible": is_app_process_accessible(),
         "rish_path": rish_path,
         "rish_ready": rish_ready,
         "uid_info": uid_info,
@@ -286,11 +293,12 @@ class ShizukuScrcpyPipe(VideoSource):
             raise RuntimeError(f"Failed to stage scrcpy-server via rish: {err_msg}")
 
         meta_opt = "send_stream_meta=true" if self._proto_major >= 4 else "send_codec_meta=true"
+        repeat_opt = " video_codec_options=repeat-previous-frame-after:long=100000" if self._decoder.backend == "ffmpeg" else ""
         server_cmd = (
             f"CLASSPATH={self.DEVICE_SERVER_PATH} app_process / com.genymobile.scrcpy.Server "
             f"{self.server_version} scid={self._scid} tunnel_forward=true audio=false video=true control=true "
             f"video_codec=h264 max_size={self.max_size} max_fps={self.max_fps} video_bit_rate={self.bit_rate} "
-            f"send_device_meta=true {meta_opt} send_frame_meta=true send_dummy_byte=true cleanup=true log_level=info"
+            f"send_device_meta=true {meta_opt} send_frame_meta=true send_dummy_byte=true cleanup=true log_level=info{repeat_opt}"
         )
         self._server_proc = subprocess.Popen(
             [self.rish_path, "-c", server_cmd],

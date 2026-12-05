@@ -3,6 +3,11 @@
 set -eu
 
 echo "=== DT-4V On-Device Shizuku Setup Check ==="
+if [ ! -e /system/bin/app_process ]; then
+  echo "[WARN] /system/bin/app_process is not accessible (DSH proot Ubuntu)."
+  echo "       Shizuku rish cannot run inside proot; use: bash scripts/setup_android_dsh.sh (Wireless Debugging loopback ADB)."
+  exit 1
+fi
 if command -v apt-get >/dev/null 2>&1; then
   echo "[ENV] Detected Debian/Ubuntu (proot) environment."
 elif command -v pkg >/dev/null 2>&1; then

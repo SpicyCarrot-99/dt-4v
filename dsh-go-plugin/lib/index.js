@@ -150,11 +150,12 @@ function probeAsync(signal) {
             ? info.devices.join(', ')
             : '无 ADB 设备'
           const shizukuReady = Boolean(info.shizuku?.rish_ready)
-          const transLabel = info.recommended_transport === 'shizuku' || shizukuReady
+          const transLabel = shizukuReady
             ? `Shizuku 就绪 (${info.shizuku?.uid_info || 'shell'})`
             : `ADB: ${devs} · scrcpy ${info.scrcpy_version || '未安装'}`
+          const decLabel = info.decoder_ready === false ? ' · 解码器缺失' : ''
           const vlmLabel = (info.vlm_l15_configured || info.vlm_l2_configured) ? 'VLM 已配置' : 'VLM 未配置'
-          shared.deviceSummary = `${transLabel} · ${vlmLabel}`
+          shared.deviceSummary = `${transLabel}${decLabel} · ${vlmLabel}`
           shared.fgSummary = info.foreground_app || (info.setup_hint && info.setup_hint !== 'ready' ? info.setup_hint : '—')
           shared.error = ''
           resolvePromise({ ok: true })

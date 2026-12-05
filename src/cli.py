@@ -4,12 +4,13 @@ from __future__ import annotations
 import argparse
 import base64
 import importlib
+import importlib.util
 import json
 import os
 import sys
 from typing import Any, List, Optional, Tuple
 
-from src.common.env import load_dotenv_file
+from src.common.env import is_vlm_env_configured, load_dotenv_file
 
 
 def _probe_python_packages() -> List[str]:
@@ -100,12 +101,14 @@ def cmd_probe() -> int:
     shizuku = probe_shizuku_environment()
     rec = resolve_transport("auto")
     missing_pkgs = _probe_python_packages()
-    l15_ok = bool(os.environ.get("DT4V_L15_BASE_URL", "").strip() and os.environ.get("DT4V_L15_MODEL", "").strip())
-    l2_ok = bool(os.environ.get("DT4V_L2_BASE_URL", "").strip() and os.environ.get("DT4V_L2_MODEL", "").strip())
+    l15_ok = is_vlm_env_configured("DT4V_L15")
+    l2_ok = is_vlm_env_configured("DT4V_L2")
+    decoder_ready = bool(shizuku.get("pyav_available") or shizuku.get("ffmpeg_path"))
+    ocr_available = importlib.util.find_spec("rapidocr_onnxruntime") is not None
 
     adb_ready = bool(rep.adb_path and rep.devices and rep.scrcpy_server_path)
     shizuku_ready = bool(shizuku.get("rish_ready") and shizuku.get("scrcpy_server_path"))
-    transport_ready = (shizuku_ready if rec == "shizuku" else adb_ready) and (len(missing_pkgs) == 0)
+    transport_ready = (shizuku_ready if rec == "shizuku" else adb_ready) and decoder_ready and (len(missing_pkgs) == 0)
 
     hints: List[str] = []
     if missing_pkgs:
@@ -113,14 +116,24 @@ def cmd_probe() -> int:
     if rec == "shizuku" and not shizuku.get("rish_ready"):
         hints.append("Export rish & rish_shizuku.dex from Shizuku App into ~/.dsh/bin/")
     elif rec == "adb" and not rep.devices:
-        hints.append("Connect Android device with USB debugging or adb connect <ip>:5555")
+        if shizuku.get("on_android") and not shizuku.get("app_process_accessible"):
+            hints.append(
+                "Run bash scripts/setup_android_dsh.sh, then pair/connect via Wireless Debugging loopback: "
+                "adb pair 127.0.0.1:<pair_port> <code> && adb connect 127.0.0.1:<port>"
+            )
+        else:
+            hints.append("Connect Android device with USB debugging or adb connect <ip>:5555")
     if not rep.scrcpy_server_path:
         hints.append("Install scrcpy or set DT4V_SCRCPY_SERVER=/path/to/scrcpy-server")
+    if not decoder_ready:
+        hints.append("Install H.264 decoder: apt-get install -y ffmpeg (or pip install av)")
 
     out: dict[str, Any] = dict(rep.__dict__)
     out["recommended_transport"] = rec
     out["shizuku"] = shizuku
     out["missing_packages"] = missing_pkgs
+    out["decoder_ready"] = decoder_ready
+    out["ocr_available"] = ocr_available
     out["transport_ready"] = transport_ready
     out["setup_hint"] = " | ".join(hints) if hints else "ready"
     out["vlm_l15_configured"] = l15_ok

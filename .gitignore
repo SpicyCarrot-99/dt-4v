@@ -8,3 +8,4 @@ __pycache__/
 dsh-go-plugin/state/
 roi_template.png
 snapshot.png
+scrcpy-server

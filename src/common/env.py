@@ -5,6 +5,27 @@ import os
 from typing import Dict, Optional
 
 
+_PLACEHOLDER_API_KEYS = {
+    "sk-your-api-key",
+    "your-api-key",
+    "changeme",
+    "placeholder",
+    "<api_key>",
+}
+
+
+def is_vlm_env_configured(prefix: str) -> bool:
+    """Return True if {prefix}_BASE_URL & {prefix}_MODEL are set and API key is not a placeholder."""
+    base_url = os.environ.get(f"{prefix}_BASE_URL", "").strip()
+    model = os.environ.get(f"{prefix}_MODEL", "").strip()
+    api_key = os.environ.get(f"{prefix}_API_KEY", "").strip()
+    if not base_url or not model:
+        return False
+    if api_key.lower() in _PLACEHOLDER_API_KEYS:
+        return False
+    return True
+
+
 def load_dotenv_file(env_path: Optional[str] = None) -> Dict[str, str]:
     """Load KEY=VALUE pairs from .env into os.environ if not already set."""
     if env_path is None:

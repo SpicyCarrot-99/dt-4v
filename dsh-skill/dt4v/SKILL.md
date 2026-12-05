@@ -34,9 +34,9 @@ description: 通过 DT-4V（双轨四层超低延迟 Android 视觉操控引擎�
   pytest tests/ -v
   ```
 
-## 2. 手机端脱机模式（Shizuku，无需电脑）
-- 在 Shizuku App 导出 `rish` 与 `rish_shizuku.dex` 到 `~/.dsh/bin/`（或 `$PREFIX/bin/`），并设置 `DT4V_SCRCPY_SERVER`。
-- 使用 `--transport shizuku`（或 `--transport auto` 自动识别）即可本机直连 `AF_UNIX` 抽象套接字控制本机。
+## 2. 手机端脱机模式（免电脑：DSH proot Ubuntu / Termux）
+- **DSH proot Ubuntu（无 `/system/bin/app_process`）**：运行 `bash scripts/setup_android_dsh.sh`，手机连 Wi-Fi 并开启「无线调试」（小米/HyperOS 同步开启「USB 调试（安全设置）」），分屏执行 `adb pair 127.0.0.1:<配对端口> <6位码>` 与 `adb connect 127.0.0.1:<连接端口>`（注意配对端口与连接端口不同）。
+- **Termux（可访问 `app_process`）**：在 Shizuku App 导出 `rish` 与 `rish_shizuku.dex` 到 `$PREFIX/bin/` 并设置 `DT4V_SCRCPY_SERVER`，使用 `--transport shizuku` 直连 `AF_UNIX`。
 
 ## 3. 安全与使用规矩
 1. **红区与隐私保护**：严禁在微信聊天页、银行/支付 App 中未经用户确认注入点击；操作前先通过 `Intent` 切到目标页面或向用户确认。

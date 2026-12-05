@@ -53,6 +53,20 @@ def find_adb_executable() -> str:
     return candidates[0] if candidates else ""
 
 
+def list_online_adb_devices(adb_path: str = "") -> List[str]:
+    """Return serials of online ADB devices (status == 'device', excluding offline/unauthorized)."""
+    exe = adb_path or find_adb_executable()
+    if not exe:
+        return []
+    _, dev_out = _run_cmd([exe, "devices"])
+    devices: List[str] = []
+    for line in dev_out.splitlines()[1:]:
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] == "device":
+            devices.append(parts[0])
+    return devices
+
+
 def find_scrcpy_executable() -> str:
     found = shutil.which("scrcpy")
     if found:
@@ -102,6 +116,9 @@ def detect_scrcpy_server_version(server_path: str = "", scrcpy_exe: str = "") ->
             import zipfile
             with zipfile.ZipFile(server_path) as zf:
                 dex = zf.read("classes.dex")
+            m_dex = re.search(rb"The server version \(([0-9]+\.[0-9]+(?:\.[0-9]+)?)\) does not match", dex)
+            if m_dex:
+                return m_dex.group(1).decode("ascii")
             for cand in ("5.0.1", "5.0", "3.1", "3.0", "2.7", "2.4"):
                 if cand.encode("ascii") in dex:
                     return cand
@@ -131,11 +148,7 @@ def probe_l0_environment() -> EnvProbeReport:
     if adb_path:
         _, out = _run_cmd([adb_path, "version"])
         adb_ver = out.splitlines()[0] if out else ""
-        _, dev_out = _run_cmd([adb_path, "devices"])
-        for line in dev_out.splitlines()[1:]:
-            parts = line.strip().split()
-            if len(parts) >= 2 and parts[1] == "device":
-                devices.append(parts[0])
+        devices = list_online_adb_devices(adb_path)
 
     scrcpy_path = find_scrcpy_executable()
     scrcpy_ver = ""
@@ -145,6 +158,9 @@ def probe_l0_environment() -> EnvProbeReport:
         scrcpy_ver, proto_major = parse_scrcpy_version(s_out)
 
     server_path = find_scrcpy_server(scrcpy_path)
+    if server_path and not scrcpy_ver:
+        scrcpy_ver = detect_scrcpy_server_version(server_path, scrcpy_path)
+        _, proto_major = parse_scrcpy_version(f"scrcpy {scrcpy_ver}")
 
     providers: List[str] = []
     cuda_ok = False
@@ -252,6 +268,8 @@ class H264StreamDecoder:
             self._restart_ffmpeg()
 
     def _ffmpeg_reader(self, proc: subprocess.Popen, w: int, h: int) -> None:
+        import numpy as np
+
         frame_bytes = w * h * 3
         stdout = proc.stdout
         if stdout is None:
@@ -280,6 +298,12 @@ class H264StreamDecoder:
                 self._ffmpeg_bin,
                 "-loglevel",
                 "error",
+                "-fflags",
+                "nobuffer",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
                 "-threads",
                 "1",
                 "-flags",
@@ -292,6 +316,8 @@ class H264StreamDecoder:
                 "rawvideo",
                 "-pix_fmt",
                 "bgr24",
+                "-flush_packets",
+                "1",
                 "pipe:1",
             ],
             stdin=subprocess.PIPE,
@@ -331,7 +357,7 @@ class H264StreamDecoder:
         self._ffmpeg_proc.stdin.flush()
         with self._ffmpeg_cond:
             if self._ffmpeg_seq == prev_seq:
-                self._ffmpeg_cond.wait(timeout=0.05)
+                self._ffmpeg_cond.wait(timeout=1.0 if prev_seq == 0 else 0.05)
             return self._ffmpeg_latest if self._ffmpeg_seq > prev_seq else None
 
     def close(self) -> None:
@@ -370,17 +396,8 @@ class ScrcpyVideoPipe(VideoSource):
         self.adb_path = adb_path or find_adb_executable()
         scrcpy_exe = find_scrcpy_executable()
         self.server_path = server_path or find_scrcpy_server(scrcpy_exe)
-        if server_version:
-            self.server_version = server_version
-            _, self._proto_major = parse_scrcpy_version(f"scrcpy {server_version}")
-        elif scrcpy_exe:
-            _, out = _run_cmd([scrcpy_exe, "--version"])
-            ver, major = parse_scrcpy_version(out)
-            self.server_version = ver or "3.1"
-            self._proto_major = major
-        else:
-            self.server_version = "3.1"
-            self._proto_major = 3
+        self.server_version = server_version or detect_scrcpy_server_version(self.server_path, scrcpy_exe)
+        _, self._proto_major = parse_scrcpy_version(f"scrcpy {self.server_version}")
 
         self.ring_buffer = LatestFrameRingBuffer()
         self._decoder = H264StreamDecoder()
@@ -510,6 +527,8 @@ class ScrcpyVideoPipe(VideoSource):
             "cleanup=true",
             "log_level=info",
         ]
+        if self._decoder.backend == "ffmpeg":
+            server_args.append("video_codec_options=repeat-previous-frame-after:long=100000")
         self._server_proc = subprocess.Popen(
             self._adb_cmd("shell", *server_args),
             stdout=subprocess.PIPE,
