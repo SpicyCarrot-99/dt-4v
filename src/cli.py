@@ -266,18 +266,21 @@ def cmd_track_a(
     mock: bool,
     serial: Optional[str],
     transport: str,
+    policy_path: Optional[str] = None,
 ) -> int:
     from src.common.coords import NormBox
     from src.guardrails.safety import SafetyGuard
     from src.l0_bus.factory import create_l0_bus
+    from src.track_a.policy import load_track_a_policy
     from src.track_a.realtime_loop import RealtimePixelLoop
 
     roi = NormBox(*roi_vals)
-    detector = _build_track_a_detector(template, onnx_model)
+    policy = load_track_a_policy(policy_path) if policy_path else None
+    detector = None if policy is not None else _build_track_a_detector(template, onnx_model)
 
     if mock:
         video, touch, _ = _make_mock_bus()
-        loop = RealtimePixelLoop(video, touch, detector, roi=roi, target_hz=hz, cooldown_s=cooldown)
+        loop = RealtimePixelLoop(video, touch, detector, roi=roi, target_hz=hz, cooldown_s=cooldown, policy=policy)
         stats = loop.run(max_cycles=cycles)
     else:
         video, touch, _, _ = create_l0_bus(transport=transport, serial=serial)
@@ -285,12 +288,14 @@ def cmd_track_a(
         try:
             video.wait_for_frame(after_seq=0, timeout=2.0)
             loop = RealtimePixelLoop(
-                video, touch, detector, roi=roi, target_hz=hz, cooldown_s=cooldown, safety_guard=SafetyGuard()
+                video, touch, detector, roi=roi, target_hz=hz, cooldown_s=cooldown, safety_guard=SafetyGuard(), policy=policy
             )
             stats = loop.run(max_cycles=cycles)
         finally:
             video.stop()
 
+    if loop.stop_reason:
+        stats["stop_reason"] = loop.stop_reason
     print(json.dumps(stats, indent=2))
     return 0
 
@@ -305,34 +310,49 @@ def cmd_auto(
     serial: Optional[str],
     db_path: str,
     transport: str,
+    policy_path: Optional[str] = None,
 ) -> int:
     from src.common.coords import NormBox
     from src.common.types import TrackMode
     from src.engine import DT4VEngine
     from src.l0_bus.factory import create_l0_bus
+    from src.track_a.policy import load_track_a_policy
     from src.track_b.l1_utg import SQLiteUTG
 
     utg = SQLiteUTG(db_path)
-    detector = _build_track_a_detector(template, onnx_model) if (template or onnx_model) else None
+    policy = load_track_a_policy(policy_path) if policy_path else None
+    detector = _build_track_a_detector(template, onnx_model) if (not policy and (template or onnx_model)) else None
     roi = NormBox(*roi_vals)
     try:
         if mock:
             video, touch, proto = _make_mock_bus()
             eng = DT4VEngine(video, touch, proto, utg=utg, humanize=False)
             eng.track_b.settle.settle_s = 0.0
+            mock_force = None
+            if (policy is not None or detector is not None) and not flow_path:
+                mock_force = TrackMode.TRACK_A
+            elif flow_path and policy is None and detector is None:
+                mock_force = TrackMode.TRACK_B
             res = eng.run_auto(
                 max_cycles=cycles,
                 track_a_detector=detector,
                 track_a_roi=roi,
                 flow_path=flow_path,
-                force_track=TrackMode.TRACK_B if flow_path else None,
+                force_track=mock_force,
+                track_a_policy=policy,
             )
         else:
             video, touch, proto, _ = create_l0_bus(transport=transport, serial=serial)
             video.start()
             try:
                 eng = DT4VEngine(video, touch, proto, utg=utg)
-                res = eng.run_auto(max_cycles=cycles, track_a_detector=detector, track_a_roi=roi, flow_path=flow_path)
+                res = eng.run_auto(
+                    max_cycles=cycles,
+                    track_a_detector=detector,
+                    track_a_roi=roi,
+                    flow_path=flow_path,
+                    track_a_policy=policy,
+                )
             finally:
                 video.stop()
         print(json.dumps(res, indent=2))
@@ -398,6 +418,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_do.add_argument("--no-humanize", action="store_true", help="Disable humanize jitter")
 
     p_ta = sub.add_parser("track-a", help="Run Track A 20-30Hz real-time pixel loop")
+    p_ta.add_argument("--policy", default=None, help="Track A declarative YAML policy path")
     p_ta.add_argument("--template", default=None, help="Template PNG path")
     p_ta.add_argument("--onnx", default=None, help="YOLOv11n ONNX model path")
     p_ta.add_argument("--roi", nargs=4, type=float, default=[0.0, 0.0, 1.0, 1.0], help="Normalized ROI x1 y1 x2 y2")
@@ -410,6 +431,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     p_auto = sub.add_parser("auto", help="Run unified Dual-Track Arbitrator engine")
     p_auto.add_argument("--flow", default=None, help="Optional Track B YAML flow")
+    p_auto.add_argument("--policy", default=None, help="Optional Track A YAML policy")
     p_auto.add_argument("--template", default=None, help="Optional Track A template PNG")
     p_auto.add_argument("--onnx", default=None, help="Optional Track A YOLOv11n ONNX model")
     p_auto.add_argument("--roi", nargs=4, type=float, default=[0.0, 0.0, 1.0, 1.0], help="Track A ROI")
@@ -453,11 +475,29 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
     if args.cmd == "track-a":
         return cmd_track_a(
-            args.template, args.onnx, args.roi, args.hz, args.cooldown, args.cycles, args.mock, args.serial, args.transport
+            args.template,
+            args.onnx,
+            args.roi,
+            args.hz,
+            args.cooldown,
+            args.cycles,
+            args.mock,
+            args.serial,
+            args.transport,
+            args.policy,
         )
     if args.cmd == "auto":
         return cmd_auto(
-            args.flow, args.template, args.onnx, args.roi, args.cycles, args.mock, args.serial, args.db, args.transport
+            args.flow,
+            args.template,
+            args.onnx,
+            args.roi,
+            args.cycles,
+            args.mock,
+            args.serial,
+            args.db,
+            args.transport,
+            args.policy,
         )
     if args.cmd == "snapshot":
         return cmd_snapshot(args.out, args.serial, args.transport, args.preview_b64)

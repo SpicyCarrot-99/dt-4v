@@ -8,7 +8,7 @@
   - `ScrcpyTouchInjector`：控制 Socket 32B 触控封包注入（支持 `humanize` ±3px + 30~60ms）。
   - `AdbProtocolBridge` / `ShizukuProtocolBridge`：Intent 短路与轻量前台包名探测（兼容 Android 17）。
 - **切轨仲裁 (`src/arbitrator.py`)**：基于前台包名 + 8×12 区块差异熵，零模型开销在 Track A / Track B 间切轨。
-- **Track A (`src/track_a/`)**：20–30Hz 实时像素闭环（静态 ROI + OpenCV 模板匹配 / YOLOv11n ONNX 优先 CUDA）。
+- **Track A (`src/track_a/`)**：20–30Hz 实时像素闭环（静态 ROI + OpenCV 模板匹配 / YOLOv11n ONNX 优先 CUDA），支持声明式多规则策略（`--policy flows/track_a_policy.example.yaml`：优先级、前置存在/缺失条件、HSV 状态、边沿触发防死点、`tap`/`swipe`/`back`/`stop`）。
 - **Track B (`src/track_b/`)**：8×12 区块静默检测（自动屏蔽动画/轮播）→ `Intent -> L1 SQLite UTG / 局部 ROI OCR -> L1.5 本地 VLM -> L2 云端 VLM`（支持 1/2 放大二次精定位、纠偏自动回写 UTG）。
 - **护栏 (`src/guardrails/`)**：`FLAG_SECURE` 黑屏方差硬熔断、银行/支付红区与敏感动作人工确认、长度 8 环形日志 `A->B->A` 震荡与无响应拉黑。
 

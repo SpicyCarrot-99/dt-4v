@@ -26,8 +26,9 @@ description: 通过 DT-4V（双轨四层超低延迟 Android 视觉操控引擎�
   ```bash
   python3 -m src.cli snapshot --out snapshot.png
   ```
-- **启动 Track A 实时像素闭环 / 双轨自动切轨 / 压测 / 单测**：
+- **启动 Track A 实时像素闭环 / 通用策略 / 双轨自动切轨 / 压测 / 单测**：
   ```bash
+  python3 -m src.cli track-a --policy flows/track_a_policy.example.yaml --hz 25
   python3 -m src.cli track-a --template roi_template.png --hz 25
   python3 -m src.cli auto --flow flows/demo_settings.yaml
   python3 bench/bench_latency.py

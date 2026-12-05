@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import sys
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from src.arbitrator import TrackArbitrator
 from src.common.coords import NormBox
@@ -12,6 +12,9 @@ from src.l0_bus.interfaces import ProtocolBus, TouchBus, VideoSource
 from src.track_a.realtime_loop import PixelDetector, RealtimePixelLoop
 from src.track_b.l1_utg import SQLiteUTG
 from src.track_b.runner import TrackBRunner
+
+if TYPE_CHECKING:
+    from src.track_a.policy import TrackAPolicy
 
 
 def cli_confirm_callback(reason: str) -> bool:
@@ -62,6 +65,7 @@ class DT4VEngine:
         track_a_roi: NormBox = NormBox(0.0, 0.0, 1.0, 1.0),
         flow_path: Optional[str] = None,
         force_track: Optional[TrackMode] = None,
+        track_a_policy: Optional["TrackAPolicy"] = None,
     ) -> Dict[str, Any]:
         track_a_loop = (
             RealtimePixelLoop(
@@ -70,12 +74,14 @@ class DT4VEngine:
                 track_a_detector,
                 roi=track_a_roi,
                 safety_guard=self.safety,
+                policy=track_a_policy,
             )
-            if track_a_detector is not None
+            if (track_a_detector is not None or track_a_policy is not None)
             else None
         )
         modes_seen = []
         flow_ran = False
+        prev_mode: Optional[TrackMode] = None
         for _ in range(max_cycles):
             pkt = self.video.wait_for_frame(after_seq=0, timeout=0.5)
             frame = pkt.frame if pkt is not None else None
@@ -84,15 +90,23 @@ class DT4VEngine:
             modes_seen.append(mode.value)
 
             if mode == TrackMode.TRACK_A and track_a_loop is not None:
+                if prev_mode != TrackMode.TRACK_A and track_a_policy is not None:
+                    track_a_policy.reset()
                 track_a_loop.step_once(frame)
+                if track_a_loop._stop_event.is_set():
+                    prev_mode = mode
+                    break
             elif mode == TrackMode.TRACK_B and flow_path and not flow_ran:
                 self.track_b.run_flow(flow_path)
                 flow_ran = True
+                prev_mode = mode
                 break
+            prev_mode = mode
 
         return {
             "cycles": len(modes_seen),
             "modes": modes_seen,
             "track_a_stats": track_a_loop.stats() if track_a_loop is not None else None,
             "flow_ran": flow_ran,
+            "stop_reason": track_a_loop.stop_reason if track_a_loop is not None else "",
         }

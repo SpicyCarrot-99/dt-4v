@@ -1,0 +1,41 @@
+name: generic_track_a_policy_example
+description: Generic multi-priority Track A policy demo (color state + edge trigger + swipe + stop)
+rules:
+  - id: stop_on_red_banner
+    priority: 100
+    roi: [0.25, 0.05, 0.75, 0.15]
+    match:
+      type: color_hsv
+      # Red spans across Hue 0/180 in OpenCV HSV (H: 0..179)
+      hsv_ranges:
+        - [[0, 140, 120], [10, 255, 255]]
+        - [[170, 140, 120], [179, 255, 255]]
+      min_ratio: 0.30
+    action: stop
+    stable_frames: 2
+
+  - id: swipe_green_slider
+    priority: 60
+    roi: [0.10, 0.65, 0.90, 0.85]
+    match:
+      type: color_hsv
+      hsv_lower: [40, 100, 100]
+      hsv_upper: [85, 255, 255]
+      min_ratio: 0.15
+    action: swipe
+    end_point: [0.85, 0.75]
+    duration_ms: 180
+    cooldown_s: 0.5
+    edge_trigger: true
+
+  - id: tap_blue_action
+    priority: 20
+    roi: [0.05, 0.15, 0.95, 0.80]
+    match:
+      type: color_hsv
+      hsv_lower: [95, 80, 100]
+      hsv_upper: [130, 255, 255]
+      min_ratio: 0.02
+    action: tap
+    cooldown_s: 0.35
+    max_triggers: 5
