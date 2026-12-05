@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dt-4v"
+version = "1.2.0"
+description = "Dual-Track Four-Layer Ultra-Low-Latency Android Vision Control Engine"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+  "av>=12.0.0",
+  "opencv-python>=4.9.0",
+  "numpy>=1.26.0,<2.3.0",
+  "onnxruntime>=1.18.0",
+  "rapidocr-onnxruntime>=1.3.20",
+  "PyYAML>=6.0.1",
+  "Pillow>=10.0.0",
+  "openai>=1.40.0",
+]
+
+[project.scripts]
+dt4v = "src.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

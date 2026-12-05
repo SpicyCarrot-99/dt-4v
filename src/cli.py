@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from src.common.coords import NormBox, NormPoint
+from src.common.env import load_dotenv_file
 from src.common.types import ForegroundApp, FramePacket, TrackMode
 from src.engine import DT4VEngine, cli_confirm_callback
 from src.guardrails.safety import SafetyGuard
@@ -109,7 +110,13 @@ def cmd_probe() -> int:
 
 
 def cmd_run_flow(
-    flow_path: str, db_path: str, mock: bool, serial: Optional[str], humanize: bool, transport: str
+    flow_path: str,
+    db_path: str,
+    mock: bool,
+    serial: Optional[str],
+    humanize: bool,
+    transport: str,
+    allow_mock_vlm: bool = False,
 ) -> int:
     utg = SQLiteUTG(db_path)
     try:
@@ -118,7 +125,7 @@ def cmd_run_flow(
             touch = _MockTouchBus(video)
             proto = _MockProtocolBus()
             runner = TrackBRunner(
-                video, touch, proto, utg, confirm_callback=cli_confirm_callback, humanize=False
+                video, touch, proto, utg, confirm_callback=cli_confirm_callback, humanize=False, allow_mock_vlm=True
             )
             runner.settle.settle_s = 0.0
             results = runner.run_flow(flow_path)
@@ -127,7 +134,13 @@ def cmd_run_flow(
             video.start()
             try:
                 runner = TrackBRunner(
-                    video, touch, proto, utg, confirm_callback=cli_confirm_callback, humanize=humanize
+                    video,
+                    touch,
+                    proto,
+                    utg,
+                    confirm_callback=cli_confirm_callback,
+                    humanize=humanize,
+                    allow_mock_vlm=allow_mock_vlm,
                 )
                 results = runner.run_flow(flow_path)
             finally:
@@ -138,6 +151,55 @@ def cmd_run_flow(
             print(
                 f"[Step {i}] success={r.success} layer={r.layer_used} pt={pt_str} "
                 f"latency={r.latency_ms:.1f}ms escalated={r.escalated} blocked={r.blocked_reason or 'none'}"
+            )
+        return 0
+    finally:
+        utg.close()
+
+
+def cmd_do(
+    goal: str,
+    max_steps: int,
+    db_path: str,
+    mock: bool,
+    serial: Optional[str],
+    humanize: bool,
+    transport: str,
+    allow_mock_vlm: bool = False,
+) -> int:
+    utg = SQLiteUTG(db_path)
+    try:
+        if mock:
+            video = _MockVideoSource()
+            touch = _MockTouchBus(video)
+            proto = _MockProtocolBus()
+            runner = TrackBRunner(
+                video, touch, proto, utg, confirm_callback=cli_confirm_callback, humanize=False, allow_mock_vlm=True
+            )
+            runner.settle.settle_s = 0.0
+            results = runner.run_goal(goal, max_steps=max_steps)
+        else:
+            video, touch, proto, _ = create_l0_bus(transport=transport, serial=serial)
+            video.start()
+            try:
+                runner = TrackBRunner(
+                    video,
+                    touch,
+                    proto,
+                    utg,
+                    confirm_callback=cli_confirm_callback,
+                    humanize=humanize,
+                    allow_mock_vlm=allow_mock_vlm,
+                )
+                results = runner.run_goal(goal, max_steps=max_steps)
+            finally:
+                video.stop()
+
+        for i, r in enumerate(results, 1):
+            pt_str = str(r.action_spec.point.to_grid1000()) if r.action_spec and r.action_spec.point else "-"
+            print(
+                f"[Goal Step {i}] success={r.success} layer={r.layer_used} pt={pt_str} "
+                f"latency={r.latency_ms:.1f}ms blocked={r.blocked_reason or 'none'}"
             )
         return 0
     finally:
@@ -231,10 +293,11 @@ def cmd_snapshot(out_path: str, serial: Optional[str], transport: str) -> int:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    load_dotenv_file()
     parser = argparse.ArgumentParser(prog="dt4v", description="DT-4V Android Vision Control Engine CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("probe", help="Probe local Python, ADB, scrcpy, CUDA/ONNX, and VLM status")
+    sub.add_parser("probe", help="Probe local Python, ADB, scrcpy, Shizuku, CUDA/ONNX, and VLM status")
 
     p_flow = sub.add_parser("run-flow", help="Run a compiled YAML flow on Track B")
     p_flow.add_argument("flow", help="Path to YAML flow file")
@@ -242,7 +305,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_flow.add_argument("--serial", default=None, help="ADB device serial")
     p_flow.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
     p_flow.add_argument("--mock", action="store_true", help="Run offline with synthetic mock L0 bus")
+    p_flow.add_argument("--allow-mock-vlm", action="store_true", help="Allow mock VLM fallback on live device")
     p_flow.add_argument("--no-humanize", action="store_true", help="Disable humanize jitter")
+
+    p_do = sub.add_parser("do", help="Execute a natural language goal on the device")
+    p_do.add_argument("goal", help="Natural language instruction")
+    p_do.add_argument("--max-steps", type=int, default=5, help="Max steps")
+    p_do.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG path")
+    p_do.add_argument("--serial", default=None, help="ADB device serial")
+    p_do.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
+    p_do.add_argument("--mock", action="store_true", help="Run offline with synthetic mock L0 bus")
+    p_do.add_argument("--allow-mock-vlm", action="store_true", help="Allow mock VLM fallback on live device")
+    p_do.add_argument("--no-humanize", action="store_true", help="Disable humanize jitter")
 
     p_ta = sub.add_parser("track-a", help="Run Track A 20-30Hz real-time pixel loop")
     p_ta.add_argument("--template", default=None, help="Template PNG path")
@@ -272,7 +346,20 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.cmd == "probe":
         return cmd_probe()
     if args.cmd == "run-flow":
-        return cmd_run_flow(args.flow, args.db, args.mock, args.serial, not args.no_humanize, args.transport)
+        return cmd_run_flow(
+            args.flow, args.db, args.mock, args.serial, not args.no_humanize, args.transport, args.allow_mock_vlm
+        )
+    if args.cmd == "do":
+        return cmd_do(
+            args.goal,
+            args.max_steps,
+            args.db,
+            args.mock,
+            args.serial,
+            not args.no_humanize,
+            args.transport,
+            args.allow_mock_vlm,
+        )
     if args.cmd == "track-a":
         return cmd_track_a(
             args.template, args.onnx, args.roi, args.hz, args.cooldown, args.cycles, args.mock, args.serial, args.transport

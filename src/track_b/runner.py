@@ -34,6 +34,7 @@ class TrackBRunner:
         confirm_callback: Optional[Callable[[str], bool]] = None,
         humanize: bool = True,
         post_verify_timeout_s: float = 0.9,
+        allow_mock_vlm: bool = True,
     ) -> None:
         self.video = video_source
         self.touch = touch_bus
@@ -47,6 +48,7 @@ class TrackBRunner:
         self.confirm_callback = confirm_callback
         self.humanize = humanize
         self.post_verify_timeout_s = post_verify_timeout_s
+        self.allow_mock_vlm = allow_mock_vlm
 
     def _wait_settled_frame(
         self,
@@ -158,13 +160,18 @@ class TrackBRunner:
                 )
 
         # Layer 1.5: Local VLM
-        if force_tier in (None, "l15"):
+        if force_tier in (None, "l15") and (self.allow_mock_vlm or self.vlm.is_l15_configured):
             cand = self.vlm.ground(prompt, frame, tier="l15", blacklisted_points=blacklisted)
             if cand.point is None or not self.anti_osc.is_blacklisted(before_phash, cand.point):
                 if cand.conf >= 0.70 or force_tier == "l15":
                     return cand, "l15"
 
         # Layer 2: Cloud VLM Fallback
+        if not self.allow_mock_vlm and not self.vlm.is_l2_configured:
+            raise RuntimeError(
+                "VLM not configured: copy .env.example to .env and set DT4V_L15_* or DT4V_L2_* "
+                "(or pass --allow-mock-vlm for dry test)"
+            )
         cand2 = self.vlm.ground(prompt, frame, tier="l2", blacklisted_points=blacklisted)
         return cand2, "l2"
 
@@ -194,17 +201,20 @@ class TrackBRunner:
         escalated = False
 
         for attempt in range(max_recovery_attempts + 1):
-            spec, layer_used = self._select_action(
-                frame=frame,
-                fg=fg,
-                before_phash=before_phash,
-                intent_key=intent_key,
-                prompt=prompt,
-                anchor_roi=anchor_roi,
-                anchor_texts=texts,
-                explicit_action=explicit_action,
-                force_tier=tier_override,
-            )
+            try:
+                spec, layer_used = self._select_action(
+                    frame=frame,
+                    fg=fg,
+                    before_phash=before_phash,
+                    intent_key=intent_key,
+                    prompt=prompt,
+                    anchor_roi=anchor_roi,
+                    anchor_texts=texts,
+                    explicit_action=explicit_action,
+                    force_tier=tier_override,
+                )
+            except RuntimeError as exc:
+                return ExecutionStepResult(success=False, before_phash=before_phash, blocked_reason=str(exc))
 
             allowed, act_violation = self.safety.check_action(
                 fg,
@@ -297,5 +307,17 @@ class TrackBRunner:
             )
             results.append(res)
             if res.blocked_reason:
+                break
+        return results
+
+    def run_goal(self, goal: str, max_steps: int = 5) -> List[ExecutionStepResult]:
+        """Execute a free-form natural language goal step-by-step until done or max_steps."""
+        results: List[ExecutionStepResult] = []
+        for idx in range(max(1, max_steps)):
+            res = self.run_step(intent_key=f"goal_{idx + 1}", prompt=goal)
+            results.append(res)
+            if res.blocked_reason:
+                break
+            if res.action_spec and res.action_spec.action == ActionType.DONE:
                 break
         return results

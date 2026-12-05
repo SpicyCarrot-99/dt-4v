@@ -1,22 +1,13 @@
 // local-dt4v: dsh-go native plugin for DT-4V Android Vision Control Engine.
 import { execFile, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const STATE_DIR = join(HERE, '..', 'state')
 const STATE_PATH = join(STATE_DIR, 'settings.json')
 
-const DEFAULT_DT4V_HOME = (() => {
-  if (process.env.DT4V_HOME) return process.env.DT4V_HOME
-  if (process.platform === 'win32') return 'E:\\gemini\\工作与学习\\dt-4v'
-  const home = process.env.HOME || ''
-  for (const cand of [join(home, 'dt-4v'), join(home, '.dsh', 'dt-4v')]) {
-    if (existsSync(cand)) return cand
-  }
-  return join(home || '.', 'dt-4v')
-})()
 const DEFAULT_FLOW = 'flows/demo_settings.yaml'
 const TIMEOUT_MS = (() => {
   const n = Number(process.env.DT4V_TIMEOUT_MS)
@@ -27,15 +18,6 @@ const FLUSH_MS = 250
 const MAX_LOG = 100
 const MAX_COPY = 8000
 const MAX_INSERT = 2000
-
-function resolvePython(home) {
-  if (process.env.DT4V_PYTHON) return process.env.DT4V_PYTHON
-  const winVenv = join(home, '.venv', 'Scripts', 'python.exe')
-  if (existsSync(winVenv)) return winVenv
-  const nixVenv = join(home, '.venv', 'bin', 'python')
-  if (existsSync(nixVenv)) return nixVenv
-  return 'python'
-}
 
 function loadSettings() {
   try {
@@ -54,6 +36,33 @@ function saveSettings(patch) {
   return next
 }
 
+function resolveDt4vHome() {
+  const saved = String(loadSettings().dt4vHome ?? '').trim()
+  const home = process.env.HOME || process.env.USERPROFILE || ''
+  const dshHome = process.env.DSH_HOME || (home ? join(home, '.dsh') : '')
+  const candidates = [
+    process.env.DT4V_HOME,
+    saved,
+    resolve(HERE, '..', '..'),
+    home ? join(home, 'dt-4v') : '',
+    dshHome ? join(dshHome, 'dt-4v') : '',
+    process.cwd(),
+  ]
+  for (const cand of candidates) {
+    if (cand && existsSync(join(cand, 'src', 'cli.py'))) return cand
+  }
+  return saved || process.env.DT4V_HOME || process.cwd()
+}
+
+function resolvePython(home) {
+  if (process.env.DT4V_PYTHON) return process.env.DT4V_PYTHON
+  const winVenv = join(home, '.venv', 'Scripts', 'python.exe')
+  if (existsSync(winVenv)) return winVenv
+  const nixVenv = join(home, '.venv', 'bin', 'python')
+  if (existsSync(nixVenv)) return nixVenv
+  return 'python'
+}
+
 function listFlows(home) {
   const flowsDir = join(home, 'flows')
   try {
@@ -68,6 +77,7 @@ function listFlows(home) {
 }
 
 const runs = new Map()
+const drafts = new Map()
 const keyOf = (scope) => scope?.sessionId ?? 'default'
 
 function killChildTree(child) {
@@ -85,9 +95,11 @@ function blankState() {
   const saved = loadSettings()
   return {
     status: 'idle',
+    goal: '',
     flow: saved.flow || DEFAULT_FLOW,
     serial: saved.serial || '',
     transport: saved.transport || 'auto',
+    dt4vHome: saved.dt4vHome || '',
     mock: Boolean(saved.mock ?? false),
     humanize: Boolean(saved.humanize ?? true),
     deviceSummary: '未探测（点「探测设备」刷新）',
@@ -121,9 +133,9 @@ function readEventValue(event) {
 }
 
 function probeAsync(state) {
-  const home = DEFAULT_DT4V_HOME
+  const home = resolveDt4vHome()
   const py = resolvePython(home)
-  return new Promise((resolve) => {
+  return new Promise((resolvePromise) => {
     execFile(
       py,
       ['-m', 'src.cli', 'probe'],
@@ -131,21 +143,25 @@ function probeAsync(state) {
       (err, stdout, stderr) => {
         if (err) {
           state.error = `探测失败：${stderr || err.message}`
-          return resolve({ ok: false })
+          return resolvePromise({ ok: false })
         }
         try {
           const info = JSON.parse(stdout)
           const devs = Array.isArray(info.devices) && info.devices.length > 0
             ? info.devices.join(', ')
-            : '无连机设备'
-          const scrcpyVer = info.scrcpy_version || '未安装'
-          state.deviceSummary = `设备：${devs} · scrcpy ${scrcpyVer}`
+            : '无 ADB 设备'
+          const shizukuReady = Boolean(info.shizuku?.rish_ready)
+          const transLabel = info.recommended_transport === 'shizuku' || shizukuReady
+            ? `Shizuku 就绪 (${info.shizuku?.uid_info || 'shell'})`
+            : `ADB: ${devs} · scrcpy ${info.scrcpy_version || '未安装'}`
+          const vlmLabel = (info.vlm_l15_configured || info.vlm_l2_configured) ? 'VLM 已配置' : 'VLM 未配置'
+          state.deviceSummary = `${transLabel} · ${vlmLabel}`
           state.fgSummary = info.foreground_app || '—'
           state.error = ''
-          resolve({ ok: true })
+          resolvePromise({ ok: true })
         } catch {
           state.error = '探测输出解析失败'
-          resolve({ ok: false })
+          resolvePromise({ ok: false })
         }
       },
     )
@@ -156,7 +172,7 @@ function startCliTask(state, args, label) {
   if (state.status === 'running') {
     killChildTree(state.child)
   }
-  const home = DEFAULT_DT4V_HOME
+  const home = resolveDt4vHome()
   const py = resolvePython(home)
   state.status = 'running'
   state.error = ''
@@ -235,7 +251,7 @@ function startCliTask(state, args, label) {
 
 function buildView(caps) {
   const zh = !String(caps?.locale).startsWith('en')
-  const flows = listFlows(DEFAULT_DT4V_HOME)
+  const flows = listFlows(resolveDt4vHome())
   return {
     v: 2,
     type: 'stack',
@@ -247,26 +263,26 @@ function buildView(caps) {
         ],
       },
       {
+        type: 'textField',
+        label: zh ? '自然语言指令（或选下方 YAML 流程）' : 'Natural Language Goal',
+        placeholder: zh ? '如：打开手机设置里的显示与亮度' : 'e.g. Open Display settings',
+        value: { $: 'data.goal' },
+        onChange: 'editGoal',
+      },
+      {
         type: 'select',
-        label: zh ? '选择流程 (YAML)' : 'Flow (YAML)',
+        label: zh ? '预设流程 (YAML)' : 'Preset Flow (YAML)',
         value: { $: 'data.flow' },
         options: flows,
         onChange: 'pickFlow',
       },
       {
-        type: 'textField',
-        label: zh ? '设备序列号（留空自动选择）' : 'ADB Serial (optional)',
-        placeholder: 'e.g. e02ee5c6',
-        value: { $: 'data.serial' },
-        onChange: 'editSerial',
-      },
-      {
         type: 'actions',
         items: [
-          { label: zh ? '运行流程' : 'Run Flow', action: 'runFlow', icon: 'play', style: 'primary' },
+          { label: zh ? '执行指令' : 'Run Goal', action: 'runGoal', icon: 'play', style: 'primary' },
+          { label: zh ? '运行流程' : 'Run Flow', action: 'runFlow', icon: 'workflow' },
           { label: zh ? '停止' : 'Stop', action: 'stopTask', icon: 'stop' },
           { label: zh ? '探测设备' : 'Probe', action: 'probe', icon: 'refresh' },
-          { label: zh ? '复制日志' : 'Copy', action: 'copyOut', icon: 'copy' },
         ],
       },
       {
@@ -295,6 +311,20 @@ function buildView(caps) {
             onChange: 'pickTransport',
           },
           {
+            type: 'textField',
+            label: zh ? '设备序列号（留空自动）' : 'ADB Serial (optional)',
+            placeholder: 'e.g. e02ee5c6',
+            value: { $: 'data.serial' },
+            onChange: 'editSerial',
+          },
+          {
+            type: 'textField',
+            label: zh ? 'DT-4V 项目目录（可选）' : 'DT-4V Home Path (optional)',
+            placeholder: 'DT4V_HOME',
+            value: { $: 'data.dt4vHome' },
+            onChange: 'editHome',
+          },
+          {
             type: 'toggle',
             label: zh ? '离线 Mock 演练模式' : 'Offline Mock Mode',
             value: { $: 'data.mock' },
@@ -311,8 +341,8 @@ function buildView(caps) {
             items: [
               { label: zh ? '抓帧自检' : 'Snapshot', action: 'runSnap', icon: 'camera' },
               { label: zh ? '延迟压测' : 'Bench', action: 'runBench', icon: 'chart' },
+              { label: zh ? '复制日志' : 'Copy', action: 'copyOut', icon: 'copy' },
               { label: zh ? '放输入框' : 'To Box', action: 'insertOut', icon: 'paste' },
-              { label: zh ? '清空日志' : 'Clear', action: 'clearOut', icon: 'clear' },
             ],
           },
         ],
@@ -325,7 +355,15 @@ export const name = 'local-dt4v'
 
 export function apply(ctx) {
   ctx.inject(['dshGo'], (ctx) => {
-    ctx.dshGo.on('dt4v-open', () => ({ open: 'panel:dt4v-panel' }))
+    ctx.dshGo.on('dt4v-open', (scope) => {
+      const key = keyOf(scope)
+      const draft = String(scope?.draft ?? '').trim()
+      if (draft) {
+        drafts.set(key, draft)
+        stateOf(key).goal = draft
+      }
+      return { open: 'panel:dt4v-panel' }
+    })
 
     ctx.dshGo.panel('dt4v-panel', {
       view: (scope, caps) => buildView(caps),
@@ -351,14 +389,16 @@ export function apply(ctx) {
           const payload = {
             deviceSummary: s.deviceSummary,
             fgSummary: s.fgSummary,
+            goal: drafts.get(key) ?? s.goal ?? '',
             flow: s.flow,
             serial: s.serial,
             transport: s.transport,
+            dt4vHome: s.dt4vHome,
             mock: s.mock,
             humanize: s.humanize,
             pct,
             statusLabel,
-            caption: s.error ? `${secs}s · ${s.error}` : `${secs}s · ${s.flow}`,
+            caption: s.error ? `${secs}s · ${s.error}` : `${secs}s · ${s.transport}`,
             recentLog: s.log.slice(-8),
           }
           const sig = JSON.stringify(payload)
@@ -373,6 +413,15 @@ export function apply(ctx) {
         return () => clearInterval(timer)
       },
       actions: {
+        editGoal: (scope, event) => {
+          const val = readEventValue(event)
+          if (typeof val === 'string') {
+            const key = keyOf(scope)
+            drafts.set(key, val)
+            stateOf(key).goal = val
+          }
+          return {}
+        },
         pickFlow: (scope, event) => {
           const val = String(readEventValue(event) ?? '')
           if (val) {
@@ -387,6 +436,15 @@ export function apply(ctx) {
             const cleanVal = val.trim()
             stateOf(keyOf(scope)).serial = cleanVal
             saveSettings({ serial: cleanVal })
+          }
+          return {}
+        },
+        editHome: (scope, event) => {
+          const val = readEventValue(event)
+          if (typeof val === 'string') {
+            const cleanVal = val.trim()
+            stateOf(keyOf(scope)).dt4vHome = cleanVal
+            saveSettings({ dt4vHome: cleanVal })
           }
           return {}
         },
@@ -416,6 +474,18 @@ export function apply(ctx) {
           const s = stateOf(keyOf(scope))
           const res = await probeAsync(s)
           return { toast: res.ok ? '设备探测完成' : (s.error || '探测失败'), refresh: true }
+        },
+        runGoal: (scope) => {
+          const key = keyOf(scope)
+          const s = stateOf(key)
+          const goal = String(drafts.get(key) ?? s.goal ?? '').trim()
+          if (!goal) return { toast: '请先输入自然语言指令' }
+          const args = ['-m', 'src.cli', 'do', goal, '--transport', s.transport || 'auto']
+          if (s.mock) args.push('--mock')
+          if (s.serial) args.push('--serial', s.serial)
+          if (!s.humanize) args.push('--no-humanize')
+          startCliTask(s, args, `执行指令：${goal.slice(0, 24)}`)
+          return { toast: '已启动指令执行', refresh: true }
         },
         runFlow: (scope) => {
           const s = stateOf(keyOf(scope))
@@ -458,15 +528,6 @@ export function apply(ctx) {
           const txt = (s.output || s.log.join('\n')).trim()
           if (!txt) return { toast: '暂无日志可插入' }
           return { insert: txt.slice(0, MAX_INSERT), toast: '已放入输入框' }
-        },
-        clearOut: (scope) => {
-          const s = stateOf(keyOf(scope))
-          if (s.status === 'running') return { toast: '任务运行中，请先停止' }
-          s.log = []
-          s.output = ''
-          s.error = ''
-          s.status = 'idle'
-          return { toast: '已清空' }
         },
       },
     })

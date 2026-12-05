@@ -22,10 +22,21 @@ from src.l0_bus.ring_buffer import LatestFrameRingBuffer
 from src.l0_bus.scrcpy_pipe import (
     H264StreamDecoder,
     _recv_exact,
+    detect_scrcpy_server_version,
     find_scrcpy_server,
     parse_scrcpy_version,
     read_video_handshake,
 )
+
+
+def _rish_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    app_id = env.get("DT4V_RISH_APP_ID", "").strip()
+    if app_id:
+        env["RISH_APPLICATION_ID"] = app_id
+    elif "RISH_APPLICATION_ID" not in env and env.get("TERMUX_VERSION"):
+        env["RISH_APPLICATION_ID"] = "com.termux"
+    return env
 
 
 def is_android_host() -> bool:
@@ -132,6 +143,7 @@ class ShizukuProtocolBridge(ProtocolBus):
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=_rish_env(),
                 timeout=timeout,
             )
             return proc.stdout or ""
@@ -173,7 +185,7 @@ class ShizukuScrcpyPipe(VideoSource):
         bit_rate: int = 4_000_000,
         rish_path: Optional[str] = None,
         server_path: Optional[str] = None,
-        server_version: str = "5.0.1",
+        server_version: Optional[str] = None,
         socket_connector: Optional[Callable[[str, float], socket.socket]] = None,
     ) -> None:
         self.max_size = max_size
@@ -181,7 +193,7 @@ class ShizukuScrcpyPipe(VideoSource):
         self.bit_rate = bit_rate
         self.rish_path = rish_path if rish_path is not None else find_rish_executable()
         self.server_path = server_path if server_path is not None else find_scrcpy_server("")
-        self.server_version = server_version
+        self.server_version = server_version or detect_scrcpy_server_version(self.server_path)
         _, self._proto_major = parse_scrcpy_version(f"scrcpy {server_version}")
         self._socket_connector = socket_connector or _connect_abstract_unix
 
@@ -238,6 +250,7 @@ class ShizukuScrcpyPipe(VideoSource):
         self._video_sock.settimeout(5.0)
         self._control_sock = self._socket_connector(socket_name, 2.0)
         self._device_name, self._width, self._height, self._is_v5_stream = read_video_handshake(self._video_sock)
+        self._decoder.set_dimensions(self._width, self._height)
         self._video_sock.settimeout(None)
 
         self._ctrl_drain_thread = threading.Thread(
@@ -258,11 +271,17 @@ class ShizukuScrcpyPipe(VideoSource):
         self.server_logs.clear()
 
         # Copy scrcpy-server into /data/local/tmp via rish
-        subprocess.run(
+        cp_proc = subprocess.run(
             [self.rish_path, "-c", f"cp {shlex.quote(self.server_path)} {self.DEVICE_SERVER_PATH}"],
             capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_rish_env(),
             timeout=5.0,
         )
+        if cp_proc.returncode != 0:
+            raise RuntimeError(f"Failed to stage scrcpy-server via rish: {cp_proc.stderr or cp_proc.stdout}")
 
         meta_opt = "send_stream_meta=true" if self._proto_major >= 4 else "send_codec_meta=true"
         server_cmd = (
@@ -275,6 +294,7 @@ class ShizukuScrcpyPipe(VideoSource):
             [self.rish_path, "-c", server_cmd],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
+            env=_rish_env(),
         )
         self._log_thread = threading.Thread(target=self._collect_server_logs, name="dt4v-shizuku-log", daemon=True)
         self._log_thread.start()
@@ -318,6 +338,7 @@ class ShizukuScrcpyPipe(VideoSource):
                     if pts_flags & (1 << 63):
                         _, w, h = struct.unpack(">III", header)
                         self._width, self._height = int(w), int(h)
+                        self._decoder.set_dimensions(self._width, self._height)
                         continue
                     is_config = bool(pts_flags & (1 << 62))
                 else:
@@ -335,6 +356,7 @@ class ShizukuScrcpyPipe(VideoSource):
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._decoder.close()
         for sock in (self._video_sock, self._control_sock):
             if sock is not None:
                 try:

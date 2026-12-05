@@ -82,6 +82,33 @@ def find_scrcpy_server(scrcpy_path: str = "") -> str:
     return ""
 
 
+def detect_scrcpy_server_version(server_path: str = "", scrcpy_exe: str = "") -> str:
+    """Detect scrcpy-server version from env, path, scrcpy CLI, or embedded dex string."""
+    env_ver = os.environ.get("DT4V_SCRCPY_VERSION", "").strip()
+    if env_ver:
+        return env_ver
+    if server_path:
+        m = re.search(r"scrcpy[^\\/]*?v?(\d+\.\d+(?:\.\d+)?)", server_path, re.IGNORECASE)
+        if m:
+            return m.group(1)
+    if scrcpy_exe:
+        _, out = _run_cmd([scrcpy_exe, "--version"])
+        ver, _ = parse_scrcpy_version(out)
+        if ver:
+            return ver
+    if server_path and os.path.isfile(server_path):
+        try:
+            import zipfile
+            with zipfile.ZipFile(server_path) as zf:
+                dex = zf.read("classes.dex")
+            for cand in ("5.0.1", "5.0", "3.1", "3.0", "2.7", "2.4"):
+                if cand.encode("ascii") in dex:
+                    return cand
+        except Exception:
+            pass
+    return "3.1"
+
+
 def parse_scrcpy_version(version_output: str) -> Tuple[str, int]:
     m = re.search(r"scrcpy\s+v?(\d+)\.(\d+)(?:\.(\d+))?", version_output, re.IGNORECASE)
     if not m:
@@ -191,16 +218,90 @@ def _is_annexb_config_only(payload: bytes) -> bool:
 
 
 class H264StreamDecoder:
-    """Reusable H.264 Annex-B decoder (prefers PyAV SLICE mode, falls back cleanly)."""
+    """Reusable H.264 Annex-B decoder (prefers PyAV SLICE mode, falls back to non-blocking ffmpeg pipe)."""
 
-    def __init__(self) -> None:
-        if av is None:
-            raise RuntimeError("PyAV (av) is not installed. Install av or ffmpeg.")
-        self._codec_ctx = av.CodecContext.create("h264", "r")
-        self._codec_ctx.thread_type = "SLICE"
+    def __init__(self, preferred_backend: str = "auto") -> None:
         self._pending_config: Optional[bytes] = None
         self.width: int = 0
         self.height: int = 0
+        self._ffmpeg_proc: Optional[subprocess.Popen] = None
+        self._ffmpeg_thread: Optional[threading.Thread] = None
+        self._ffmpeg_cond = threading.Condition()
+        self._ffmpeg_latest: Optional[np.ndarray] = None
+        self._ffmpeg_seq: int = 0
+        self._codec_ctx = None
+
+        use_pyav = (preferred_backend in ("auto", "pyav")) and (av is not None)
+        if use_pyav:
+            self.backend = "pyav"
+            self._codec_ctx = av.CodecContext.create("h264", "r")
+            self._codec_ctx.thread_type = "SLICE"
+        else:
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if not ffmpeg_bin:
+                raise RuntimeError("Neither PyAV (av) nor ffmpeg is installed.")
+            self.backend = "ffmpeg"
+            self._ffmpeg_bin = ffmpeg_bin
+
+    def set_dimensions(self, width: int, height: int) -> None:
+        if width <= 0 or height <= 0:
+            return
+        if (width, height) != (self.width, self.height):
+            self.width, self.height = int(width), int(height)
+            self._restart_ffmpeg()
+
+    def _ffmpeg_reader(self, proc: subprocess.Popen, w: int, h: int) -> None:
+        frame_bytes = w * h * 3
+        stdout = proc.stdout
+        if stdout is None:
+            return
+        while True:
+            buf = bytearray()
+            while len(buf) < frame_bytes:
+                chunk = stdout.read(frame_bytes - len(buf))
+                if not chunk:
+                    return
+                buf.extend(chunk)
+            arr = np.frombuffer(bytes(buf), dtype=np.uint8).reshape((h, w, 3)).copy()
+            with self._ffmpeg_cond:
+                self._ffmpeg_latest = arr
+                self._ffmpeg_seq += 1
+                self._ffmpeg_cond.notify_all()
+
+    def _restart_ffmpeg(self) -> None:
+        if self.backend != "ffmpeg":
+            return
+        self.close()
+        if self.width <= 0 or self.height <= 0:
+            return
+        proc = subprocess.Popen(
+            [
+                self._ffmpeg_bin,
+                "-loglevel",
+                "error",
+                "-threads",
+                "1",
+                "-flags",
+                "low_delay",
+                "-f",
+                "h264",
+                "-i",
+                "pipe:0",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "pipe:1",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        self._ffmpeg_proc = proc
+        self._ffmpeg_thread = threading.Thread(
+            target=self._ffmpeg_reader, args=(proc, self.width, self.height), daemon=True
+        )
+        self._ffmpeg_thread.start()
 
     def decode(self, payload: bytes, is_config: bool = False) -> Optional[np.ndarray]:
         if is_config or _is_annexb_config_only(payload):
@@ -210,13 +311,37 @@ class H264StreamDecoder:
             payload = self._pending_config + payload
             self._pending_config = None
 
-        packet = av.Packet(payload)
-        frames = self._codec_ctx.decode(packet)
-        latest_bgr: Optional[np.ndarray] = None
-        for frm in frames:
-            latest_bgr = frm.to_ndarray(format="bgr24")
-            self.height, self.width = latest_bgr.shape[:2]
-        return latest_bgr
+        if self.backend == "pyav":
+            packet = av.Packet(payload)
+            frames = self._codec_ctx.decode(packet)
+            latest_bgr: Optional[np.ndarray] = None
+            for frm in frames:
+                latest_bgr = frm.to_ndarray(format="bgr24")
+                self.height, self.width = latest_bgr.shape[:2]
+            return latest_bgr
+
+        if self._ffmpeg_proc is None:
+            self._restart_ffmpeg()
+        if self._ffmpeg_proc is None or self._ffmpeg_proc.stdin is None:
+            return None
+
+        prev_seq = self._ffmpeg_seq
+        self._ffmpeg_proc.stdin.write(payload)
+        self._ffmpeg_proc.stdin.flush()
+        with self._ffmpeg_cond:
+            if self._ffmpeg_seq == prev_seq:
+                self._ffmpeg_cond.wait(timeout=0.05)
+            return self._ffmpeg_latest if self._ffmpeg_seq > prev_seq else None
+
+    def close(self) -> None:
+        if self._ffmpeg_proc is not None:
+            try:
+                if self._ffmpeg_proc.stdin:
+                    self._ffmpeg_proc.stdin.close()
+                self._ffmpeg_proc.terminate()
+            except Exception:
+                pass
+            self._ffmpeg_proc = None
 
 
 class ScrcpyVideoPipe(VideoSource):
@@ -417,6 +542,7 @@ class ScrcpyVideoPipe(VideoSource):
         self._control_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
         self._device_name, self._width, self._height, self._is_v5_stream = read_video_handshake(self._video_sock)
+        self._decoder.set_dimensions(self._width, self._height)
         self._video_sock.settimeout(None)
 
         self._ctrl_drain_thread = threading.Thread(
@@ -437,6 +563,7 @@ class ScrcpyVideoPipe(VideoSource):
                     if pts_flags & (1 << 63):
                         _, w, h = struct.unpack(">III", header)
                         self._width, self._height = int(w), int(h)
+                        self._decoder.set_dimensions(self._width, self._height)
                         continue
                     is_config = bool(pts_flags & (1 << 62))
                 else:
@@ -453,6 +580,7 @@ class ScrcpyVideoPipe(VideoSource):
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._decoder.close()
         for sock in (self._video_sock, self._control_sock):
             if sock is not None:
                 try:
