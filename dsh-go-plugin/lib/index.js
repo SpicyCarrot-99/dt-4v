@@ -8,7 +8,15 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const STATE_DIR = join(HERE, '..', 'state')
 const STATE_PATH = join(STATE_DIR, 'settings.json')
 
-const DEFAULT_DT4V_HOME = process.env.DT4V_HOME || 'E:\\gemini\\工作与学习\\dt-4v'
+const DEFAULT_DT4V_HOME = (() => {
+  if (process.env.DT4V_HOME) return process.env.DT4V_HOME
+  if (process.platform === 'win32') return 'E:\\gemini\\工作与学习\\dt-4v'
+  const home = process.env.HOME || ''
+  for (const cand of [join(home, 'dt-4v'), join(home, '.dsh', 'dt-4v')]) {
+    if (existsSync(cand)) return cand
+  }
+  return join(home || '.', 'dt-4v')
+})()
 const DEFAULT_FLOW = 'flows/demo_settings.yaml'
 const TIMEOUT_MS = (() => {
   const n = Number(process.env.DT4V_TIMEOUT_MS)
@@ -62,12 +70,24 @@ function listFlows(home) {
 const runs = new Map()
 const keyOf = (scope) => scope?.sessionId ?? 'default'
 
+function killChildTree(child) {
+  if (!child) return
+  try {
+    if (process.platform === 'win32' && child.pid) {
+      execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {})
+    } else {
+      child.kill('SIGTERM')
+    }
+  } catch {}
+}
+
 function blankState() {
   const saved = loadSettings()
   return {
     status: 'idle',
     flow: saved.flow || DEFAULT_FLOW,
     serial: saved.serial || '',
+    transport: saved.transport || 'auto',
     mock: Boolean(saved.mock ?? false),
     humanize: Boolean(saved.humanize ?? true),
     deviceSummary: '未探测（点「探测设备」刷新）',
@@ -134,7 +154,7 @@ function probeAsync(state) {
 
 function startCliTask(state, args, label) {
   if (state.status === 'running') {
-    try { state.child?.kill('SIGTERM') } catch {}
+    killChildTree(state.child)
   }
   const home = DEFAULT_DT4V_HOME
   const py = resolvePython(home)
@@ -203,7 +223,7 @@ function startCliTask(state, args, label) {
   })
 
   const timer = setTimeout(() => {
-    try { child.kill('SIGTERM') } catch {}
+    killChildTree(child)
     if (state.status === 'running') {
       state.status = 'error'
       state.error = '执行超时，已自动停止'
@@ -264,6 +284,17 @@ function buildView(caps) {
         expanded: false,
         children: [
           {
+            type: 'select',
+            label: zh ? '传输通道' : 'Transport',
+            value: { $: 'data.transport' },
+            options: [
+              { label: zh ? '自动 (PC走ADB / 手机走Shizuku)' : 'Auto', value: 'auto' },
+              { label: zh ? 'ADB (USB / 无线调试)' : 'ADB', value: 'adb' },
+              { label: zh ? 'Shizuku (手机脱机直连)' : 'Shizuku (On-device)', value: 'shizuku' },
+            ],
+            onChange: 'pickTransport',
+          },
+          {
             type: 'toggle',
             label: zh ? '离线 Mock 演练模式' : 'Offline Mock Mode',
             value: { $: 'data.mock' },
@@ -322,6 +353,7 @@ export function apply(ctx) {
             fgSummary: s.fgSummary,
             flow: s.flow,
             serial: s.serial,
+            transport: s.transport,
             mock: s.mock,
             humanize: s.humanize,
             pct,
@@ -358,6 +390,14 @@ export function apply(ctx) {
           }
           return {}
         },
+        pickTransport: (scope, event) => {
+          const val = String(readEventValue(event) ?? 'auto')
+          if (['auto', 'adb', 'shizuku'].includes(val)) {
+            stateOf(keyOf(scope)).transport = val
+            saveSettings({ transport: val })
+          }
+          return { toast: `传输通道：${val}` }
+        },
         toggleMock: (scope, event) => {
           const s = stateOf(keyOf(scope))
           const raw = readEventValue(event)
@@ -379,7 +419,7 @@ export function apply(ctx) {
         },
         runFlow: (scope) => {
           const s = stateOf(keyOf(scope))
-          const args = ['-m', 'src.cli', 'run-flow', s.flow]
+          const args = ['-m', 'src.cli', 'run-flow', s.flow, '--transport', s.transport || 'auto']
           if (s.mock) args.push('--mock')
           if (s.serial) args.push('--serial', s.serial)
           if (!s.humanize) args.push('--no-humanize')
@@ -388,7 +428,7 @@ export function apply(ctx) {
         },
         runSnap: (scope) => {
           const s = stateOf(keyOf(scope))
-          const args = ['-m', 'src.cli', 'snapshot', '--out', 'snapshot.png']
+          const args = ['-m', 'src.cli', 'snapshot', '--out', 'snapshot.png', '--transport', s.transport || 'auto']
           if (s.serial) args.push('--serial', s.serial)
           startCliTask(s, args, '抓取实时帧 snapshot.png')
           return { toast: '正在抓帧…', refresh: true }
@@ -401,7 +441,7 @@ export function apply(ctx) {
         stopTask: (scope) => {
           const s = stateOf(keyOf(scope))
           if (s.status !== 'running') return { toast: '当前没有运行中的任务' }
-          try { s.child?.kill('SIGTERM') } catch {}
+          killChildTree(s.child)
           s.status = 'error'
           s.error = '已手动停止'
           s.endedAt = Date.now()

@@ -34,7 +34,11 @@ Python 解释器：`E:\gemini\工作与学习\dt-4v\.venv\Scripts\python.exe`
   .\.venv\Scripts\python.exe bench\bench_latency.py
   ```
 
-## 安全与使用规矩
-1. **红区与隐私保护**：严禁在微信聊天页、银行/支付 App 中未经用户确认注入点击；操作前先通过 `Intent` 切到目标页面或向用户确认。
-2. **无线 ADB 提示**：若需拔线在手机端 `dsh-go` 遥控，先插线执行 `adb tcpip 5555` 与 `adb connect <手机IP>:5555`。
-3. **小米 / HyperOS 设备**：需在开发者选项开启「USB 调试（安全设置）」以允许模拟点击。
+## 3. 手机端脱机模式（Shizuku，无需电脑）
+- 在 Shizuku App 导出 `rish` 与 `rish_shizuku.dex` 到手机 `$PREFIX/bin/` 或 `~/.dsh/bin/`，并设置 `DT4V_SCRCPY_SERVER`。
+- 使用 `--transport shizuku`（或 `--transport auto` 自动识别）即可本机直连 `AF_UNIX` 抽象套接字控制本机：
+  ```bash
+  python -m src.cli probe
+  python -m src.cli run-flow flows/demo_settings.yaml --transport shizuku
+  ```
+- 小米 / HyperOS 设备仍需在开发者选项开启「USB 调试（安全设置）」。

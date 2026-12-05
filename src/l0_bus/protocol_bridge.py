@@ -4,11 +4,38 @@ from __future__ import annotations
 import re
 import subprocess
 import time
-from typing import Optional
+from typing import List, Optional
 
 from src.common.types import ForegroundApp
 from src.l0_bus.interfaces import ProtocolBus
 from src.l0_bus.scrcpy_pipe import find_adb_executable
+
+
+def build_intent_shell_args(uri_or_component: str) -> List[str]:
+    """Build Android shell am/monkey arguments for Intent shortcut."""
+    target = uri_or_component.strip()
+    if not target:
+        return []
+    if "://" in target:
+        return ["am", "start", "-a", "android.intent.action.VIEW", "-d", target]
+    if "/" in target:
+        return ["am", "start", "-n", target]
+    if target.startswith("android.") or ".action." in target:
+        return ["am", "start", "-a", target]
+    return ["monkey", "-p", target, "-c", "android.intent.category.LAUNCHER", "1"]
+
+
+def parse_foreground_app_from_dumpsys(win_out: str, act_out: str = "") -> ForegroundApp:
+    """Parse foreground (package, activity) from dumpsys window/activity output."""
+    m = re.search(r"mCurrentFocus=Window\{[^\s]+\s+u\d+\s+([^\s/]+)/([^\s\}]+)", win_out)
+    if not m:
+        m = re.search(r"mFocusedApp=ActivityRecord\{[^\s]+\s+u\d+\s+([^\s/]+)/([^\s\}]+)", win_out)
+    if not m and act_out:
+        m = re.search(
+            r"(?:mResumedActivity|topResumedActivity)[=:]\s*ActivityRecord\{[^\s]+\s+u\d+\s+([^\s/]+)/([^\s\}]+)",
+            act_out,
+        )
+    return ForegroundApp(package=m.group(1), activity=m.group(2)) if m else ForegroundApp(package="unknown")
 
 
 class AdbProtocolBridge(ProtocolBus):
@@ -48,17 +75,10 @@ class AdbProtocolBridge(ProtocolBus):
             return ""
 
     def launch_intent(self, uri_or_component: str) -> bool:
-        target = uri_or_component.strip()
-        if not target:
+        args = build_intent_shell_args(uri_or_component)
+        if not args:
             return False
-        if "://" in target:
-            out = self._adb_shell("am", "start", "-a", "android.intent.action.VIEW", "-d", target)
-        elif "/" in target:
-            out = self._adb_shell("am", "start", "-n", target)
-        elif target.startswith("android.") or ".action." in target:
-            out = self._adb_shell("am", "start", "-a", target)
-        else:
-            out = self._adb_shell("monkey", "-p", target, "-c", "android.intent.category.LAUNCHER", "1")
+        out = self._adb_shell(*args)
         return "Error" not in out and "Exception" not in out
 
     def get_foreground_app(self) -> ForegroundApp:
@@ -67,14 +87,11 @@ class AdbProtocolBridge(ProtocolBus):
             return self._last_fg
 
         out = self._adb_shell("dumpsys", "window", "displays")
-        m = re.search(r"mCurrentFocus=Window\{[^\s]+\s+u\d+\s+([^\s/]+)/([^\s\}]+)", out)
-        if not m:
-            m = re.search(r"mFocusedApp=ActivityRecord\{[^\s]+\s+u\d+\s+([^\s/]+)/([^\s\}]+)", out)
-        if not m:
+        fg = parse_foreground_app_from_dumpsys(out)
+        if fg.package == "unknown":
             out2 = self._adb_shell("dumpsys", "activity", "activities")
-            m = re.search(r"(?:mResumedActivity|topResumedActivity)[=:]\s*ActivityRecord\{[^\s]+\s+u\d+\s+([^\s/]+)/([^\s\}]+)", out2)
+            fg = parse_foreground_app_from_dumpsys(out, out2)
 
-        fg = ForegroundApp(package=m.group(1), activity=m.group(2)) if m else ForegroundApp(package="unknown")
         self._last_fg = fg
         self._last_fg_ts = now
         return fg

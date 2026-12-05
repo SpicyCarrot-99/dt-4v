@@ -14,7 +14,11 @@ import sys
 import threading
 from typing import Deque, List, Optional, Tuple
 
-import av
+try:
+    import av  # type: ignore
+except ImportError:
+    av = None  # type: ignore
+
 import numpy as np
 
 from src.common.types import EnvProbeReport, FramePacket
@@ -186,6 +190,35 @@ def _is_annexb_config_only(payload: bytes) -> bool:
     return has_cfg
 
 
+class H264StreamDecoder:
+    """Reusable H.264 Annex-B decoder (prefers PyAV SLICE mode, falls back cleanly)."""
+
+    def __init__(self) -> None:
+        if av is None:
+            raise RuntimeError("PyAV (av) is not installed. Install av or ffmpeg.")
+        self._codec_ctx = av.CodecContext.create("h264", "r")
+        self._codec_ctx.thread_type = "SLICE"
+        self._pending_config: Optional[bytes] = None
+        self.width: int = 0
+        self.height: int = 0
+
+    def decode(self, payload: bytes, is_config: bool = False) -> Optional[np.ndarray]:
+        if is_config or _is_annexb_config_only(payload):
+            self._pending_config = payload
+            return None
+        if self._pending_config is not None:
+            payload = self._pending_config + payload
+            self._pending_config = None
+
+        packet = av.Packet(payload)
+        frames = self._codec_ctx.decode(packet)
+        latest_bgr: Optional[np.ndarray] = None
+        for frm in frames:
+            latest_bgr = frm.to_ndarray(format="bgr24")
+            self.height, self.width = latest_bgr.shape[:2]
+        return latest_bgr
+
+
 class ScrcpyVideoPipe(VideoSource):
     """Direct headless scrcpy-server (v2/v3/v4/v5) + PyAV H.264 stream into LatestFrameRingBuffer."""
 
@@ -224,9 +257,7 @@ class ScrcpyVideoPipe(VideoSource):
             self._proto_major = 3
 
         self.ring_buffer = LatestFrameRingBuffer()
-        self._codec_ctx = av.CodecContext.create("h264", "r")
-        self._codec_ctx.thread_type = "SLICE"
-        self._pending_config: Optional[bytes] = None
+        self._decoder = H264StreamDecoder()
         self._width: int = 0
         self._height: int = 0
         self._device_name: str = ""
@@ -272,21 +303,11 @@ class ScrcpyVideoPipe(VideoSource):
         return self.ring_buffer.wait_for_frame(after_seq=after_seq, timeout=timeout)
 
     def decode_h264_packet(self, payload: bytes, is_config: bool = False) -> Optional[np.ndarray]:
-        """Decode an H.264 Annex-B packet via PyAV into BGR ndarray."""
-        if is_config or _is_annexb_config_only(payload):
-            self._pending_config = payload
-            return None
-        if self._pending_config is not None:
-            payload = self._pending_config + payload
-            self._pending_config = None
-
-        packet = av.Packet(payload)
-        frames = self._codec_ctx.decode(packet)
-        latest_bgr: Optional[np.ndarray] = None
-        for frm in frames:
-            latest_bgr = frm.to_ndarray(format="bgr24")
-            self._height, self._width = latest_bgr.shape[:2]
-        return latest_bgr
+        """Decode an H.264 Annex-B packet via H264StreamDecoder into BGR ndarray."""
+        bgr = self._decoder.decode(payload, is_config=is_config)
+        if bgr is not None:
+            self._width, self._height = self._decoder.width, self._decoder.height
+        return bgr
 
     def _collect_server_logs(self) -> None:
         proc = self._server_proc

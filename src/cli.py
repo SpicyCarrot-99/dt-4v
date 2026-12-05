@@ -14,11 +14,12 @@ from src.common.coords import NormBox, NormPoint
 from src.common.types import ForegroundApp, FramePacket, TrackMode
 from src.engine import DT4VEngine, cli_confirm_callback
 from src.guardrails.safety import SafetyGuard
+from src.l0_bus.factory import create_l0_bus, resolve_transport
 from src.l0_bus.interfaces import ProtocolBus, TouchBus, VideoSource
 from src.l0_bus.protocol_bridge import AdbProtocolBridge
 from src.l0_bus.ring_buffer import LatestFrameRingBuffer
-from src.l0_bus.scrcpy_pipe import ScrcpyVideoPipe, probe_l0_environment
-from src.l0_bus.touch_injector import ScrcpyTouchInjector
+from src.l0_bus.scrcpy_pipe import probe_l0_environment
+from src.l0_bus.shizuku_bus import probe_shizuku_environment
 from src.track_a.realtime_loop import OpenCVTemplateDetector, RealtimePixelLoop, YoloV11OnnxDetector
 from src.track_b.l1_utg import SQLiteUTG
 from src.track_b.runner import TrackBRunner
@@ -96,6 +97,8 @@ def cmd_probe() -> int:
     rep = probe_l0_environment()
     vlm = VLMEscalator()
     out = dict(rep.__dict__)
+    out["recommended_transport"] = resolve_transport("auto")
+    out["shizuku"] = probe_shizuku_environment()
     out["vlm_l15_configured"] = vlm.is_l15_configured
     out["vlm_l2_configured"] = vlm.is_l2_configured
     if rep.devices:
@@ -105,7 +108,9 @@ def cmd_probe() -> int:
     return 0
 
 
-def cmd_run_flow(flow_path: str, db_path: str, mock: bool, serial: Optional[str], humanize: bool) -> int:
+def cmd_run_flow(
+    flow_path: str, db_path: str, mock: bool, serial: Optional[str], humanize: bool, transport: str
+) -> int:
     utg = SQLiteUTG(db_path)
     try:
         if mock:
@@ -118,11 +123,9 @@ def cmd_run_flow(flow_path: str, db_path: str, mock: bool, serial: Optional[str]
             runner.settle.settle_s = 0.0
             results = runner.run_flow(flow_path)
         else:
-            video = ScrcpyVideoPipe(serial=serial)
+            video, touch, proto, _ = create_l0_bus(transport=transport, serial=serial)
             video.start()
             try:
-                touch = ScrcpyTouchInjector(lambda: video.control_socket, video.get_resolution)
-                proto = AdbProtocolBridge(serial=serial)
                 runner = TrackBRunner(
                     video, touch, proto, utg, confirm_callback=cli_confirm_callback, humanize=humanize
                 )
@@ -150,6 +153,7 @@ def cmd_track_a(
     cycles: int,
     mock: bool,
     serial: Optional[str],
+    transport: str,
 ) -> int:
     roi = NormBox(*roi_vals)
     if onnx_model:
@@ -170,11 +174,10 @@ def cmd_track_a(
         loop = RealtimePixelLoop(video, touch, detector, roi=roi, target_hz=hz, cooldown_s=cooldown)
         stats = loop.run(max_cycles=cycles)
     else:
-        video = ScrcpyVideoPipe(serial=serial)
+        video, touch, _, _ = create_l0_bus(transport=transport, serial=serial)
         video.start()
         try:
             video.wait_for_frame(after_seq=0, timeout=2.0)
-            touch = ScrcpyTouchInjector(lambda: video.control_socket, video.get_resolution)
             loop = RealtimePixelLoop(
                 video, touch, detector, roi=roi, target_hz=hz, cooldown_s=cooldown, safety_guard=SafetyGuard()
             )
@@ -186,7 +189,9 @@ def cmd_track_a(
     return 0
 
 
-def cmd_auto(flow_path: Optional[str], cycles: int, mock: bool, serial: Optional[str], db_path: str) -> int:
+def cmd_auto(
+    flow_path: Optional[str], cycles: int, mock: bool, serial: Optional[str], db_path: str, transport: str
+) -> int:
     utg = SQLiteUTG(db_path)
     try:
         if mock:
@@ -197,11 +202,9 @@ def cmd_auto(flow_path: Optional[str], cycles: int, mock: bool, serial: Optional
             eng.track_b.settle.settle_s = 0.0
             res = eng.run_auto(max_cycles=cycles, flow_path=flow_path, force_track=TrackMode.TRACK_B if flow_path else None)
         else:
-            video = ScrcpyVideoPipe(serial=serial)
+            video, touch, proto, _ = create_l0_bus(transport=transport, serial=serial)
             video.start()
             try:
-                touch = ScrcpyTouchInjector(lambda: video.control_socket, video.get_resolution)
-                proto = AdbProtocolBridge(serial=serial)
                 eng = DT4VEngine(video, touch, proto, utg=utg)
                 res = eng.run_auto(max_cycles=cycles, flow_path=flow_path)
             finally:
@@ -212,8 +215,8 @@ def cmd_auto(flow_path: Optional[str], cycles: int, mock: bool, serial: Optional
         utg.close()
 
 
-def cmd_snapshot(out_path: str, serial: Optional[str]) -> int:
-    video = ScrcpyVideoPipe(serial=serial, max_fps=30)
+def cmd_snapshot(out_path: str, serial: Optional[str], transport: str) -> int:
+    video, _, _, _ = create_l0_bus(transport=transport, serial=serial, max_fps=30)
     video.start()
     try:
         pkt = video.wait_for_frame(after_seq=0, timeout=3.0)
@@ -237,6 +240,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_flow.add_argument("flow", help="Path to YAML flow file")
     p_flow.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG path")
     p_flow.add_argument("--serial", default=None, help="ADB device serial")
+    p_flow.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
     p_flow.add_argument("--mock", action="store_true", help="Run offline with synthetic mock L0 bus")
     p_flow.add_argument("--no-humanize", action="store_true", help="Disable humanize jitter")
 
@@ -248,6 +252,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_ta.add_argument("--cooldown", type=float, default=0.35, help="Tap cooldown seconds")
     p_ta.add_argument("--cycles", type=int, default=30, help="Max cycles to run")
     p_ta.add_argument("--serial", default=None, help="ADB device serial")
+    p_ta.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
     p_ta.add_argument("--mock", action="store_true", help="Run offline with synthetic mock L0 bus")
 
     p_auto = sub.add_parser("auto", help="Run unified Dual-Track Arbitrator engine")
@@ -255,23 +260,27 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_auto.add_argument("--cycles", type=int, default=10, help="Max cycles")
     p_auto.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG path")
     p_auto.add_argument("--serial", default=None, help="ADB device serial")
+    p_auto.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
     p_auto.add_argument("--mock", action="store_true", help="Run offline with synthetic mock L0 bus")
 
     p_snap = sub.add_parser("snapshot", help="Capture one live frame via scrcpy (zero screencap)")
     p_snap.add_argument("--out", default="snapshot.png", help="Output PNG path")
     p_snap.add_argument("--serial", default=None, help="ADB device serial")
+    p_snap.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
 
     args = parser.parse_args(argv)
     if args.cmd == "probe":
         return cmd_probe()
     if args.cmd == "run-flow":
-        return cmd_run_flow(args.flow, args.db, args.mock, args.serial, not args.no_humanize)
+        return cmd_run_flow(args.flow, args.db, args.mock, args.serial, not args.no_humanize, args.transport)
     if args.cmd == "track-a":
-        return cmd_track_a(args.template, args.onnx, args.roi, args.hz, args.cooldown, args.cycles, args.mock, args.serial)
+        return cmd_track_a(
+            args.template, args.onnx, args.roi, args.hz, args.cooldown, args.cycles, args.mock, args.serial, args.transport
+        )
     if args.cmd == "auto":
-        return cmd_auto(args.flow, args.cycles, args.mock, args.serial, args.db)
+        return cmd_auto(args.flow, args.cycles, args.mock, args.serial, args.db, args.transport)
     if args.cmd == "snapshot":
-        return cmd_snapshot(args.out, args.serial)
+        return cmd_snapshot(args.out, args.serial, args.transport)
     return 1
 
 
