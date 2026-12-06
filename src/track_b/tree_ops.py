@@ -1,12 +1,14 @@
 """Base & Main-Tree bundle export, merge, and distillation summary helpers."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from typing import Any, Dict, List, Optional
 
 from src.shell.controller import ShellController
 from src.track_b.l1_utg import SQLiteUTG
+from src.track_b.skill_cards import SkillCard, SkillCardStore, SkillStep
 
 
 def export_base_bundle(
@@ -15,10 +17,13 @@ def export_base_bundle(
     package: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Export a portable Base bundle containing UTG snapshot and optional Shell memory."""
+    store = SkillCardStore(utg.conn)
+    cards = [dataclasses.asdict(c) for c in store.list_skill_cards(package=package, only_certified=False)]
     bundle: Dict[str, Any] = {
         "schema_version": 1,
         "utg": utg.export_utg_snapshot(package=package),
         "shell": shell.export_memory(package=package) if shell is not None else None,
+        "skill_cards": cards,
     }
     return bundle
 
@@ -40,7 +45,23 @@ def merge_base_bundle(
     shell_snap = bundle.get("shell")
     if shell is not None and shell_snap is not None:
         shell_stats = shell.import_memory(shell_snap)
-    return {"utg": utg_stats, "shell": shell_stats}
+
+    skill_cards_merged = 0
+    raw_cards = bundle.get("skill_cards")
+    if isinstance(raw_cards, list) and raw_cards:
+        store = SkillCardStore(utg.conn)
+        for item in raw_cards:
+            if not isinstance(item, dict) or not item.get("skill_id"):
+                continue
+            steps = [
+                SkillStep(**s) if isinstance(s, dict) else s
+                for s in (item.get("steps") or [])
+            ]
+            card_kwargs = {k: v for k, v in item.items() if k != "steps"}
+            store.upsert_skill_card(SkillCard(steps=steps, **card_kwargs))
+            skill_cards_merged += 1
+
+    return {"utg": utg_stats, "shell": shell_stats, "skill_cards_merged": skill_cards_merged}
 
 
 def _read_trace_stats(trace_jsonl_path: Optional[str], package: Optional[str] = None) -> Dict[str, Any]:
@@ -131,11 +152,27 @@ def summarize_base_tree(
         "trace_steps": trace_sum["trace_steps"],
         "trace_success_rate": trace_sum["trace_success_rate"],
     }
+    store = SkillCardStore(utg.conn)
+    certified_cards = [
+        {
+            "skill_id": c.skill_id,
+            "package": c.package,
+            "activity": c.activity,
+            "title": c.title,
+            "steps_count": len(c.steps),
+            "support_sessions": c.support_sessions,
+            "falsified_count": c.falsified_count,
+            "mdl_gain": c.mdl_gain,
+        }
+        for c in store.list_skill_cards(package=package, only_certified=True)
+    ]
+
     return {
         "overview": overview,
         "reusable_skills": reusable_skills,
         "failure_hotspots": hotspots,
         "insights": insights,
+        "certified_skill_cards": certified_cards,
     }
 
 
@@ -179,4 +216,16 @@ def format_tree_summary_markdown(summary: Dict[str, Any]) -> str:
             lines.append(f"- {ins}")
     else:
         lines.append("- No special insights yet.")
+
+    lines.extend(["", "## 5. Certified Skill Cards (Soft Priors)"])
+    cert_cards = summary.get("certified_skill_cards", [])
+    if cert_cards:
+        for sc in cert_cards:
+            lines.append(
+                f"- `{sc['skill_id']}` ({sc.get('package', '')} / {sc.get('activity', '')}): "
+                f"title=`{sc.get('title', '')}`, steps={sc.get('steps_count', 0)}, "
+                f"sessions={sc.get('support_sessions', 0)}, mdl_gain={sc.get('mdl_gain', 0.0):.2f}"
+            )
+    else:
+        lines.append("- None certified yet.")
     return "\n".join(lines) + "\n"

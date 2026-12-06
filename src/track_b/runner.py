@@ -3,20 +3,24 @@ from __future__ import annotations
 
 import hashlib
 import time
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+import uuid
+from typing import Any, Callable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
 from src.common.coords import NormBox, NormPoint
-from src.common.imaging import compute_phash64, hamming_distance
+from src.common.imaging import compute_grid_sig_384, compute_phash64, hamming_distance
 from src.common.tracer import SessionTracer
 from src.common.types import ActionSpec, ActionType, ExecutionStepResult, ForegroundApp
 from src.guardrails.anti_oscillation import AntiOscillationGuard
 from src.guardrails.safety import SafetyGuard
 from src.l0_bus.interfaces import ProtocolBus, TouchBus, VideoSource
 from src.shell.controller import ShellController
+from src.shell.stats import classify_route_track
+from src.track_b.distiller import sanitize_pii_text
 from src.track_b.l1_utg import LocalROIAnchorMatcher, SQLiteUTG, load_flow_yaml
 from src.track_b.settle_detector import SettleDetector
+from src.track_b.skill_cards import SkillCardStore, TAMProgress
 from src.track_b.vlm_escalator import VLMEscalator
 
 _COORD_ACTIONS = (ActionType.TAP, ActionType.LONG_PRESS)
@@ -47,6 +51,9 @@ class TrackBRunner:
         app_version_provider: Optional[Callable[[str], str]] = None,
         tracer: Optional[SessionTracer] = None,
         sleep_fn: Optional[Callable[[float], None]] = None,
+        strict_l1_gate: bool = False,
+        enable_soft_priors: bool = True,
+        stage_traces: bool = True,
     ) -> None:
         self.video = video_source
         self.touch = touch_bus
@@ -69,6 +76,19 @@ class TrackBRunner:
         self.shell: Optional[ShellController] = (
             shell if shell is not None else (ShellController(conn=self.utg.conn) if enable_shell else None)
         )
+        self.strict_l1_gate = bool(strict_l1_gate)
+        self.enable_soft_priors = bool(enable_soft_priors)
+        self.stage_traces = bool(stage_traces)
+        self.skill_store = SkillCardStore(self.utg.conn)
+        self.reset_session()
+
+    def reset_session(self, goal: str = "") -> None:
+        self._l1_session_locked: Set[int] = set()
+        self._consecutive_stalls: int = 0
+        self._recovery_reset_count: int = 0
+        self._recent_failed_actions: List[str] = []
+        self._session_uuid: str = uuid.uuid4().hex[:12]
+        self._tam_progress = TAMProgress(goal=goal)
 
     @staticmethod
     def _goal_intent_key(goal: str, step_idx: int) -> str:
@@ -180,29 +200,46 @@ class TrackBRunner:
 
         # Layer 1a: UTG Reflex
         if force_tier is None:
-            matched = self.utg.match_state(fg.package, fg.activity, before_phash)
+            grid_sig = compute_grid_sig_384(frame)
+            matched = self.utg.match_state_detailed(fg.package, fg.activity, before_phash, grid_sig_384=grid_sig)
             if matched is not None:
-                state_id, _ = matched
-                edge = self.utg.lookup_edge(state_id, intent_key)
-                if edge is not None and edge.norm_xy is not None:
-                    if not self.anti_osc.is_blacklisted(before_phash, edge.norm_xy):
-                        pt = edge.norm_xy
-                        if edge.anchor_roi is not None and (anchor_texts or edge.anchor_text):
-                            targets = list(anchor_texts) if anchor_texts else [edge.anchor_text]
-                            ocr_pt = self.roi_matcher.match_text_in_roi(frame, edge.anchor_roi, targets)
-                            if ocr_pt is not None:
-                                pt = ocr_pt
-                        return (
-                            ActionSpec(
-                                action=ActionType(edge.action),
-                                point=pt,
-                                conf=edge.confidence,
-                                source_layer="l1_utg",
-                                roi=edge.anchor_roi,
-                                meta={"utg_state_id": state_id},
-                            ),
-                            "l1_utg",
-                        )
+                state_id, d_masked, _ = matched
+                if state_id not in self._l1_session_locked:
+                    edge = self.utg.lookup_edge(state_id, intent_key)
+                    if edge is not None and edge.norm_xy is not None:
+                        l1_allowed = not (edge.edge_class == "PARAM_DYNAMIC" or edge.is_mse)
+                        if l1_allowed and self.strict_l1_gate:
+                            p_route = min(edge.wilson95_lcb, edge.beta_lcb90)
+                            n_eff = edge.succ_decayed + edge.fail_decayed
+                            l1_allowed = (
+                                classify_route_track(
+                                    d_masked=d_masked,
+                                    p_route=p_route,
+                                    n_eff=n_eff,
+                                    edge_class=edge.edge_class,
+                                    is_mse=edge.is_mse,
+                                    l1_locked=False,
+                                )
+                                == "L1_REFLEX"
+                            )
+                        if l1_allowed and not self.anti_osc.is_blacklisted(before_phash, edge.norm_xy):
+                            pt = edge.norm_xy
+                            if edge.anchor_roi is not None and (anchor_texts or edge.anchor_text):
+                                targets = list(anchor_texts) if anchor_texts else [edge.anchor_text]
+                                ocr_pt = self.roi_matcher.match_text_in_roi(frame, edge.anchor_roi, targets)
+                                if ocr_pt is not None:
+                                    pt = ocr_pt
+                            return (
+                                ActionSpec(
+                                    action=ActionType(edge.action),
+                                    point=pt,
+                                    conf=edge.confidence,
+                                    source_layer="l1_utg",
+                                    roi=edge.anchor_roi,
+                                    meta={"utg_state_id": state_id},
+                                ),
+                                "l1_utg",
+                            )
 
         # Layer 1b: Cold-start Local ROI OCR Anchor (never full-screen)
         if force_tier is None and anchor_roi is not None and anchor_texts:
@@ -228,11 +265,29 @@ class TrackBRunner:
                 skip_l15 = bool(skip_fn(shell_ctx))
         self._last_skip_l15 = skip_l15
 
+        # Soft Priors + TAM Progress for VLM tiers
+        soft_prior_text = ""
+        matched_skill_ids: List[str] = []
+        if self.enable_soft_priors:
+            hints = self.skill_store.retrieve_step_hints(
+                fg.package, fg.activity, f"{intent_key} {prompt}", max_hints=2, only_certified=True
+            )
+            matched_skill_ids = [h.skill_id for h in hints]
+            parts = [h.format_text() for h in hints]
+            tam_str = self._tam_progress.format_summary()
+            if tam_str:
+                parts.append(f"[TAM] {tam_str}")
+            soft_prior_text = " ".join(parts)
+
         # Layer 1.5: Local VLM
         if not skip_l15 and force_tier in (None, "l15") and (self.allow_mock_vlm or self.vlm.is_l15_configured):
             rec_fn = getattr(self.shell, "record_tier_outcome", None) if self.shell is not None else None
             try:
-                cand = self.vlm.ground(prompt, frame, tier="l15", blacklisted_points=blacklisted)
+                cand = self.vlm.ground(
+                    prompt, frame, tier="l15", blacklisted_points=blacklisted, soft_prior_text=soft_prior_text
+                )
+                if matched_skill_ids:
+                    cand.meta["matched_skill_ids"] = matched_skill_ids
                 if cand.point is None or not self.anti_osc.is_blacklisted(before_phash, cand.point):
                     if cand.conf >= 0.70 or force_tier == "l15":
                         return cand, "l15"
@@ -250,7 +305,11 @@ class TrackBRunner:
                 "(or pass --allow-mock-vlm for dry test)"
             )
         try:
-            cand2 = self.vlm.ground(prompt, frame, tier="l2", blacklisted_points=blacklisted)
+            cand2 = self.vlm.ground(
+                prompt, frame, tier="l2", blacklisted_points=blacklisted, soft_prior_text=soft_prior_text
+            )
+            if matched_skill_ids:
+                cand2.meta["matched_skill_ids"] = matched_skill_ids
             return cand2, "l2"
         except Exception as exc:
             raise RuntimeError(f"L2 VLM error: {exc}") from exc
@@ -520,16 +579,74 @@ class TrackBRunner:
                         "grid_adjusted": tap_tr.grid_adjusted if tap_tr is not None else False,
                     }
 
-            # UTG consecutive-failure demotion bookkeeping
+            # UTG consecutive-failure demotion bookkeeping & session lockout
             utg_sid = spec.meta.get("utg_state_id") if spec.meta else None
             if layer_used == "l1_utg" and utg_sid is not None:
                 if state_changed:
                     self.utg.record_edge_success(int(utg_sid), intent_key)
                 else:
                     self.utg.record_edge_failure(int(utg_sid), intent_key)
+                    self._l1_session_locked.add(int(utg_sid))
+
+            # Soft Prior falsification bookkeeping
+            if spec.meta and spec.meta.get("hint_applicable") is False:
+                for sid in spec.meta.get("matched_skill_ids") or []:
+                    self.skill_store.record_falsification(str(sid))
 
             # P_route online tier outcome learning
             total_shell_ms += _tier_rec(state_changed)
+
+            # Stage PII-scrubbed trace for offline distillation
+            if self.stage_traces and hasattr(self.utg, "record_trace_staging"):
+                try:
+                    self.utg.record_trace_staging(
+                        session_id=self._session_uuid,
+                        step_idx=self._step_counter,
+                        package=fg.package,
+                        activity=fg.activity,
+                        intent_key=sanitize_pii_text(intent_key),
+                        action=spec.action.value,
+                        layer_used=layer_used,
+                        success=state_changed,
+                        state_changed=state_changed,
+                        params={"prompt": sanitize_pii_text(prompt), "text": sanitize_pii_text(spec.text)},
+                    )
+                    self._step_counter += 1
+                except Exception:
+                    pass
+
+            # TAM progress & sparse context reset on consecutive stalls / oscillation
+            if state_changed:
+                self._consecutive_stalls = 0
+                self._tam_progress.completed_steps.append(intent_key)
+                self._tam_progress.current_step += 1
+            else:
+                self._consecutive_stalls += 1
+                fail_tag = f"{intent_key}:{spec.action.value}"
+                self._recent_failed_actions.append(fail_tag)
+                self._tam_progress.failed_actions.append(fail_tag)
+                if self._consecutive_stalls >= 2 or (alert is not None and alert.code == "OSCILLATION_ABA"):
+                    if self._recovery_reset_count >= 3:
+                        res = ExecutionStepResult(
+                            success=False,
+                            action_spec=spec,
+                            before_phash=before_phash,
+                            after_phash=after_phash,
+                            latency_ms=(time.perf_counter() - t0) * 1000.0,
+                            layer_used=layer_used,
+                            escalated=True,
+                            blocked_reason="MAX_RECOVERY_RESETS_EXCEEDED",
+                            shell_overhead_ms=total_shell_ms,
+                        )
+                        self._emit_trace(
+                            intent_key=intent_key, prompt=prompt, fg=fg, app_ver=app_ver, layer_used=layer_used,
+                            spec=spec, raw_pt=raw_pt, tap_tr=tap_tr, state_changed=state_changed, result=res,
+                            before_frame=first_frame, after_frame=after_frame,
+                        )
+                        return res
+                    self._recovery_reset_count += 1
+                    self.vlm.sparse_context_reset(self._tam_progress.format_summary(), self._recent_failed_actions)
+                    self._consecutive_stalls = 0
 
             # Write back new UTG state & edge on verified success (only meaningful coordinate actions)
             if (
@@ -601,6 +718,7 @@ class TrackBRunner:
         return NormPoint(min(1.0, max(0.0, x)), min(1.0, max(0.0, y)))
 
     def run_flow(self, yaml_path: str) -> List[ExecutionStepResult]:
+        self.reset_session(goal=yaml_path)
         flow = load_flow_yaml(yaml_path)
         intent_uri = str(flow.get("intent", "")).strip()
         if intent_uri:
@@ -634,6 +752,7 @@ class TrackBRunner:
 
     def run_goal(self, goal: str, max_steps: int = 5) -> List[ExecutionStepResult]:
         """Execute a free-form natural language goal step-by-step until done or max_steps."""
+        self.reset_session(goal=goal)
         results: List[ExecutionStepResult] = []
         total = max(1, max_steps)
         for idx in range(total):

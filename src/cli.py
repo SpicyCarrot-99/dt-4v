@@ -215,6 +215,7 @@ def cmd_run_flow(
     confirm_sensitive: bool = False,
     no_shell: bool = False,
     trace_dir: Optional[str] = None,
+    strict_l1: bool = False,
 ) -> int:
     from src.l0_bus.factory import create_l0_bus
     from src.track_b.l1_utg import SQLiteUTG
@@ -236,6 +237,7 @@ def cmd_run_flow(
                 allow_mock_vlm=True,
                 enable_shell=not no_shell,
                 tracer=tracer,
+                strict_l1_gate=strict_l1,
             )
             runner.settle.settle_s = 0.0
             results = runner.run_flow(flow_path)
@@ -256,6 +258,7 @@ def cmd_run_flow(
                     enable_shell=not no_shell,
                     app_version_provider=getattr(proto, "get_app_version", None),
                     tracer=tracer,
+                    strict_l1_gate=strict_l1,
                 )
                 results = runner.run_flow(flow_path)
             finally:
@@ -285,6 +288,7 @@ def cmd_do(
     confirm_sensitive: bool = False,
     no_shell: bool = False,
     trace_dir: Optional[str] = None,
+    strict_l1: bool = False,
 ) -> int:
     from src.l0_bus.factory import create_l0_bus
     from src.track_b.l1_utg import SQLiteUTG
@@ -306,6 +310,7 @@ def cmd_do(
                 allow_mock_vlm=True,
                 enable_shell=not no_shell,
                 tracer=tracer,
+                strict_l1_gate=strict_l1,
             )
             runner.settle.settle_s = 0.0
             results = runner.run_goal(goal, max_steps=max_steps)
@@ -326,6 +331,7 @@ def cmd_do(
                     enable_shell=not no_shell,
                     app_version_provider=getattr(proto, "get_app_version", None),
                     tracer=tracer,
+                    strict_l1_gate=strict_l1,
                 )
                 results = runner.run_goal(goal, max_steps=max_steps)
             finally:
@@ -796,6 +802,55 @@ def cmd_tree_summarize(
     return 0
 
 
+def cmd_tree_distill(
+    db_path: str,
+    trace_jsonl: Optional[str] = None,
+    n_min: int = 2,
+    max_nodes: int = 500,
+) -> int:
+    if not os.path.exists(db_path):
+        print(f"Error: database not found: {db_path}", file=sys.stderr)
+        return 2
+    from src.track_b.distiller import run_offline_distillation
+    from src.track_b.l1_utg import SQLiteUTG
+
+    utg = SQLiteUTG(db_path)
+    try:
+        res = run_offline_distillation(
+            utg,
+            trace_jsonl_path=trace_jsonl,
+            n_min=n_min,
+            max_nodes_per_bucket=max_nodes,
+        )
+    finally:
+        utg.close()
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_tree_skills(
+    package: Optional[str],
+    db_path: str,
+    show_all: bool = False,
+) -> int:
+    if not os.path.exists(db_path):
+        print(json.dumps({"skills": [], "count": 0}, indent=2))
+        return 0
+    import dataclasses
+    from src.track_b.l1_utg import SQLiteUTG
+    from src.track_b.skill_cards import SkillCardStore
+
+    utg = SQLiteUTG(db_path)
+    try:
+        store = SkillCardStore(utg.conn)
+        cards = store.list_skill_cards(package=package, only_certified=not show_all)
+        data = [dataclasses.asdict(c) for c in cards]
+    finally:
+        utg.close()
+    print(json.dumps({"skills": data, "count": len(data)}, indent=2))
+    return 0
+
+
 def cmd_explore(
     seeds_path: Optional[str],
     goals: list[str],
@@ -810,6 +865,7 @@ def cmd_explore(
     serial: Optional[str],
     transport: str,
     no_shell: bool,
+    strict_l1: bool = False,
 ) -> int:
     import yaml
     from src.l0_bus.factory import create_l0_bus
@@ -841,6 +897,7 @@ def cmd_explore(
                 allow_mock_vlm=True,
                 enable_shell=not no_shell,
                 tracer=tracer,
+                strict_l1_gate=strict_l1,
             )
             runner.settle.settle_s = 0.0
             for _ in range(max(1, rounds)):
@@ -864,6 +921,7 @@ def cmd_explore(
                     enable_shell=not no_shell,
                     app_version_provider=getattr(proto, "get_app_version", None),
                     tracer=tracer,
+                    strict_l1_gate=strict_l1,
                 )
                 for _ in range(max(1, rounds)):
                     for g in seed_goals:
@@ -920,6 +978,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_flow.add_argument("--no-humanize", action="store_true", help="Disable humanize jitter")
     p_flow.add_argument("--no-shell", action="store_true", help="Disable Shell-Main adaptive calibration")
     p_flow.add_argument("--trace-dir", default=None, help="Write step trace (trace.jsonl + thumbnails) to this dir")
+    p_flow.add_argument("--strict-l1", action="store_true", help="Enable v3.0 strict L1 reflex gate")
 
     p_do = sub.add_parser("do", help="Execute a natural language goal on the device")
     p_do.add_argument("goal", help="Natural language instruction")
@@ -933,6 +992,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_do.add_argument("--no-humanize", action="store_true", help="Disable humanize jitter")
     p_do.add_argument("--no-shell", action="store_true", help="Disable Shell-Main adaptive calibration")
     p_do.add_argument("--trace-dir", default=None, help="Write step trace (trace.jsonl + thumbnails) to this dir")
+    p_do.add_argument("--strict-l1", action="store_true", help="Enable v3.0 strict L1 reflex gate")
 
     p_ta = sub.add_parser("track-a", help="Run Track A 20-30Hz real-time pixel loop")
     p_ta.add_argument("--policy", default=None, help="Track A declarative YAML policy path")
@@ -1024,6 +1084,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_tr_sum.add_argument("--out-md", default=None, help="Optional output Markdown summary path")
     p_tr_sum.add_argument("--package", "-p", "--pkg", dest="package", default=None, help="Filter by package")
 
+    p_tr_dist = tree_sub.add_parser("distill", help="Run offline distillation to induce/certify Skill Cards")
+    p_tr_dist.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG DB path")
+    p_tr_dist.add_argument("--trace-jsonl", default=None, help="Optional trace.jsonl path")
+    p_tr_dist.add_argument("--n-min", type=int, default=2, help="Minimum distinct sessions to induce skill")
+    p_tr_dist.add_argument("--max-nodes", type=int, default=500, help="Max nodes per bucket")
+
+    p_tr_skills = tree_sub.add_parser("skills", help="List distilled Skill Cards")
+    p_tr_skills.add_argument("--package", "-p", "--pkg", dest="package", default=None, help="Filter by package")
+    p_tr_skills.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG DB path")
+    p_tr_skills.add_argument("--all", action="store_true", help="Include uncertified/revoked skills")
+
     p_exp = sub.add_parser("explore", help="Run automated multi-round Base UTG + Shell exploration")
     p_exp.add_argument("--seeds", default=None, help="Path to YAML seed manifest")
     p_exp.add_argument("--goal", action="append", default=[], help="Goal string (repeatable)")
@@ -1038,6 +1109,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_exp.add_argument("--serial", default=None, help="ADB device serial")
     p_exp.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
     p_exp.add_argument("--no-shell", action="store_true", help="Disable Shell-Main adaptive calibration")
+    p_exp.add_argument("--strict-l1", action="store_true", help="Enable v3.0 strict L1 reflex gate")
 
     args = parser.parse_args(argv)
     if args.cmd == "probe":
@@ -1054,6 +1126,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.confirm_sensitive,
             args.no_shell,
             args.trace_dir,
+            args.strict_l1,
         )
     if args.cmd == "do":
         return cmd_do(
@@ -1068,6 +1141,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.confirm_sensitive,
             args.no_shell,
             args.trace_dir,
+            args.strict_l1,
         )
     if args.cmd == "track-a":
         return cmd_track_a(
@@ -1133,6 +1207,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             return cmd_tree_merge(args.in_path, args.db)
         if args.tree_cmd == "summarize":
             return cmd_tree_summarize(args.db, args.trace_dir, args.out_md, args.package)
+        if args.tree_cmd == "distill":
+            return cmd_tree_distill(args.db, args.trace_jsonl, args.n_min, args.max_nodes)
+        if args.tree_cmd == "skills":
+            return cmd_tree_skills(args.package, args.db, args.all)
     if args.cmd == "explore":
         return cmd_explore(
             args.seeds,
@@ -1148,6 +1226,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.serial,
             args.transport,
             args.no_shell,
+            args.strict_l1,
         )
     return 1
 

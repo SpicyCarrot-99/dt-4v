@@ -40,5 +40,8 @@ jobs:
           python -m src.cli tree status --db dt4v_ci_base.db
           python -m src.cli tree merge --in dt4v_ci_base.json --db dt4v_ci_smoke.db
           python -m src.cli tree summarize --db dt4v_ci_smoke.db --out-md dt4v_ci_main.md
+          python -m src.cli tree distill --db dt4v_ci_smoke.db
+          python -m src.cli tree skills --db dt4v_ci_smoke.db
+          python -m src.cli do "打开设置" --mock --strict-l1 --db dt4v_ci_smoke.db
           python bench/bench_latency.py
           python -c "import shutil, pathlib; [pathlib.Path(f).unlink(missing_ok=True) for f in ('dt4v_ci_smoke.db', 'dt4v_ci_base.db', 'dt4v_ci_base.json', 'dt4v_ci_base.md', 'dt4v_ci_main.md')]; shutil.rmtree('dt4v_ci_trace', ignore_errors=True)"

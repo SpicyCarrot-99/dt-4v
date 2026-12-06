@@ -14,7 +14,8 @@ import numpy as np
 import yaml
 
 from src.common.coords import NormBox, NormPoint, backproject_local_to_global, crop_image_by_norm_box
-from src.common.imaging import hamming_distance
+from src.common.imaging import hamming_distance, masked_hamming_ratio
+from src.shell.stats import edge_route_lcb, time_decay_factor
 
 
 @dataclass
@@ -30,6 +31,14 @@ class UTGEdge:
     confidence: float
     hit_count: int
     fail_count: int
+    edge_class: str = "STATIC_NAV"
+    is_mse: bool = False
+    slot_schema: Optional[str] = None
+    succ_decayed: float = 0.0
+    fail_decayed: float = 0.0
+    wilson95_lcb: float = 0.0
+    beta_lcb90: float = 0.0
+    updated_at: float = 0.0
 
 
 class SQLiteUTG:
@@ -75,13 +84,98 @@ class SQLiteUTG:
             )
             """
         )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS skill_cards (
+                skill_id TEXT PRIMARY KEY,
+                package TEXT NOT NULL,
+                activity TEXT NOT NULL DEFAULT '',
+                intent_pattern TEXT NOT NULL,
+                preconditions_json TEXT NOT NULL DEFAULT '{}',
+                tips_json TEXT NOT NULL DEFAULT '[]',
+                fgse_passed INTEGER NOT NULL DEFAULT 0,
+                falsified_count INTEGER NOT NULL DEFAULT 0,
+                support_sessions INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS skill_steps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                skill_id TEXT NOT NULL,
+                step_idx INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                slot_schema TEXT,
+                param_type TEXT NOT NULL DEFAULT 'STATIC',
+                is_mse INTEGER NOT NULL DEFAULT 0,
+                fallback_hint TEXT NOT NULL DEFAULT '',
+                UNIQUE(skill_id, step_idx)
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS trace_staging (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                step_idx INTEGER NOT NULL,
+                package TEXT NOT NULL,
+                activity TEXT NOT NULL DEFAULT '',
+                intent_key TEXT NOT NULL,
+                action TEXT NOT NULL,
+                layer_used TEXT NOT NULL,
+                success INTEGER NOT NULL,
+                state_changed INTEGER NOT NULL,
+                params_json TEXT NOT NULL DEFAULT '{}',
+                created_at REAL NOT NULL
+            )
+            """
+        )
+        self._migrate_schema(cur)
         self.conn.commit()
+
+    def _migrate_schema(self, cur: sqlite3.Cursor) -> None:
+        state_cols = {r["name"] for r in cur.execute("PRAGMA table_info(states)").fetchall()}
+        for col, ddl in (
+            ("mask_static_384", "BLOB"),
+            ("grid_sig_384", "BLOB"),
+            ("wgrid_quant", "BLOB"),
+            ("last_active_ts", "REAL DEFAULT 0.0"),
+            ("is_active", "INTEGER DEFAULT 1"),
+        ):
+            if col not in state_cols:
+                cur.execute(f"ALTER TABLE states ADD COLUMN {col} {ddl}")
+
+        edge_cols = {r["name"] for r in cur.execute("PRAGMA table_info(edges)").fetchall()}
+        for col, ddl in (
+            ("edge_class", "TEXT DEFAULT 'STATIC_NAV'"),
+            ("is_mse", "INTEGER DEFAULT 0"),
+            ("slot_schema", "TEXT"),
+            ("succ_decayed", "REAL DEFAULT 0.0"),
+            ("fail_decayed", "REAL DEFAULT 0.0"),
+            ("wilson95_lcb", "REAL DEFAULT 0.0"),
+            ("beta_lcb90", "REAL DEFAULT 0.0"),
+        ):
+            if col not in edge_cols:
+                cur.execute(f"ALTER TABLE edges ADD COLUMN {col} {ddl}")
 
     def close(self) -> None:
         self.conn.close()
 
-    def upsert_state(self, package: str, activity: str, phash: int) -> int:
+    def upsert_state(
+        self,
+        package: str,
+        activity: str,
+        phash: int,
+        grid_sig_384: Optional[bytes] = None,
+        mask_static_384: Optional[bytes] = None,
+        wgrid_quant: Optional[bytes] = None,
+        is_active: int = 1,
+    ) -> int:
         phash_hex = f"{int(phash):016x}"
+        now = time.time()
         cur = self.conn.cursor()
         cur.execute(
             "SELECT id FROM states WHERE package=? AND activity=? AND phash=?",
@@ -89,13 +183,73 @@ class SQLiteUTG:
         )
         row = cur.fetchone()
         if row:
-            return int(row["id"])
+            sid = int(row["id"])
+            cur.execute(
+                """
+                UPDATE states SET
+                    grid_sig_384=COALESCE(?, grid_sig_384),
+                    mask_static_384=COALESCE(?, mask_static_384),
+                    wgrid_quant=COALESCE(?, wgrid_quant),
+                    last_active_ts=?,
+                    is_active=?
+                WHERE id=?
+                """,
+                (grid_sig_384, mask_static_384, wgrid_quant, now, int(is_active), sid),
+            )
+            self.conn.commit()
+            return sid
         cur.execute(
-            "INSERT INTO states (package, activity, phash, created_at) VALUES (?, ?, ?, ?)",
-            (package, activity, phash_hex, time.time()),
+            """
+            INSERT INTO states (package, activity, phash, created_at, grid_sig_384, mask_static_384, wgrid_quant, last_active_ts, is_active)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (package, activity, phash_hex, now, grid_sig_384, mask_static_384, wgrid_quant, now, int(is_active)),
         )
         self.conn.commit()
         return int(cur.lastrowid)
+
+    def match_state_detailed(
+        self,
+        package: str,
+        activity: str,
+        phash: int,
+        max_hamming: int = 6,
+        grid_sig_384: Optional[bytes] = None,
+        max_masked_dist: float = 0.0625,
+    ) -> Optional[Tuple[int, float, int]]:
+        """Return (state_id, d_masked, phash_dist) using 384-bit masked Hamming when available, else pHash64."""
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT id, phash, grid_sig_384, mask_static_384 FROM states WHERE package=? AND activity=?",
+            (package, activity),
+        )
+        rows = cur.fetchall()
+        if not rows:
+            cur.execute("SELECT id, phash, grid_sig_384, mask_static_384 FROM states WHERE package=?", (package,))
+            rows = cur.fetchall()
+
+        best_masked: Optional[Tuple[int, float, int]] = None
+        best_phash: Optional[Tuple[int, float, int]] = None
+        valid_query_sig = isinstance(grid_sig_384, (bytes, bytearray)) and len(grid_sig_384) == 48
+
+        for r in rows:
+            pdist = hamming_distance(phash, int(r["phash"], 16))
+            row_sig = r["grid_sig_384"]
+            row_mask = r["mask_static_384"]
+            if valid_query_sig and isinstance(row_sig, (bytes, bytearray)) and len(row_sig) == 48:
+                mask_arg = bytes(row_mask) if isinstance(row_mask, (bytes, bytearray)) and len(row_mask) == 48 else None
+                try:
+                    d_masked = masked_hamming_ratio(bytes(grid_sig_384), bytes(row_sig), mask_arg)
+                    if d_masked <= max_masked_dist:
+                        if best_masked is None or d_masked < best_masked[1]:
+                            best_masked = (int(r["id"]), d_masked, pdist)
+                except ValueError:
+                    pass
+            if pdist <= max_hamming:
+                if best_phash is None or pdist < best_phash[2]:
+                    best_phash = (int(r["id"]), pdist / 64.0, pdist)
+
+        return best_masked if best_masked is not None else best_phash
 
     def match_state(
         self,
@@ -103,24 +257,19 @@ class SQLiteUTG:
         activity: str,
         phash: int,
         max_hamming: int = 6,
+        grid_sig_384: Optional[bytes] = None,
+        max_masked_dist: float = 0.0625,
     ) -> Optional[Tuple[int, int]]:
         """Return (state_id, hamming_dist) for closest matching state."""
-        cur = self.conn.cursor()
-        cur.execute(
-            "SELECT id, phash FROM states WHERE package=? AND activity=?",
-            (package, activity),
+        res = self.match_state_detailed(
+            package,
+            activity,
+            phash,
+            max_hamming=max_hamming,
+            grid_sig_384=grid_sig_384,
+            max_masked_dist=max_masked_dist,
         )
-        rows = cur.fetchall()
-        if not rows:
-            cur.execute("SELECT id, phash FROM states WHERE package=?", (package,))
-            rows = cur.fetchall()
-
-        best: Optional[Tuple[int, int]] = None
-        for r in rows:
-            dist = hamming_distance(phash, int(r["phash"], 16))
-            if dist <= max_hamming and (best is None or dist < best[1]):
-                best = (int(r["id"]), dist)
-        return best
+        return (res[0], res[2]) if res is not None else None
 
     def upsert_edge(
         self,
@@ -140,11 +289,25 @@ class SQLiteUTG:
         )
         nx = norm_xy.x if norm_xy is not None else None
         ny = norm_xy.y if norm_xy is not None else None
+        now = time.time()
+        _, w95, b90 = edge_route_lcb(1.0, 0.0)
         cur = self.conn.cursor()
+        existing = cur.execute(
+            "SELECT succ_decayed, fail_decayed, updated_at FROM edges WHERE src_state_id=? AND intent_key=?",
+            (src_state_id, intent_key),
+        ).fetchone()
+        if existing:
+            age_days = max(0.0, (now - float(existing["updated_at"])) / 86400.0)
+            decay = time_decay_factor(age_days, 14.0)
+            s_dec = float(existing["succ_decayed"] or 0.0) * decay + 1.0
+            f_dec = float(existing["fail_decayed"] or 0.0) * decay
+            _, w95, b90 = edge_route_lcb(s_dec, f_dec)
+        else:
+            s_dec, f_dec = 1.0, 0.0
         cur.execute(
             """
-            INSERT INTO edges (src_state_id, intent_key, action, norm_x, norm_y, roi_json, anchor_text, dst_state_id, confidence, hit_count, fail_count, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)
+            INSERT INTO edges (src_state_id, intent_key, action, norm_x, norm_y, roi_json, anchor_text, dst_state_id, confidence, hit_count, fail_count, updated_at, succ_decayed, fail_decayed, wilson95_lcb, beta_lcb90)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)
             ON CONFLICT(src_state_id, intent_key) DO UPDATE SET
                 action=excluded.action,
                 norm_x=excluded.norm_x,
@@ -155,29 +318,52 @@ class SQLiteUTG:
                 confidence=excluded.confidence,
                 hit_count=edges.hit_count + 1,
                 fail_count=0,
-                updated_at=excluded.updated_at
+                updated_at=excluded.updated_at,
+                succ_decayed=excluded.succ_decayed,
+                fail_decayed=excluded.fail_decayed,
+                wilson95_lcb=excluded.wilson95_lcb,
+                beta_lcb90=excluded.beta_lcb90
             """,
-            (src_state_id, intent_key, action, nx, ny, roi_str, anchor_text, dst_state_id, confidence, time.time()),
+            (src_state_id, intent_key, action, nx, ny, roi_str, anchor_text, dst_state_id, confidence, now, s_dec, f_dec, w95, b90),
         )
         self.conn.commit()
         return int(cur.lastrowid)
 
-    def record_edge_success(self, src_state_id: int, intent_key: str) -> None:
+    def _update_edge_decay(self, src_state_id: int, intent_key: str, success: bool) -> None:
+        now = time.time()
         cur = self.conn.cursor()
-        cur.execute(
-            "UPDATE edges SET fail_count=0, hit_count=hit_count+1, updated_at=? WHERE src_state_id=? AND intent_key=?",
-            (time.time(), src_state_id, intent_key),
-        )
+        row = cur.execute(
+            "SELECT succ_decayed, fail_decayed, updated_at FROM edges WHERE src_state_id=? AND intent_key=?",
+            (src_state_id, intent_key),
+        ).fetchone()
+        if not row:
+            return
+        age_days = max(0.0, (now - float(row["updated_at"])) / 86400.0)
+        decay = time_decay_factor(age_days, 14.0)
+        s_dec = float(row["succ_decayed"] or 0.0) * decay + (1.0 if success else 0.0)
+        f_dec = float(row["fail_decayed"] or 0.0) * decay + (0.0 if success else 1.0)
+        _, w95, b90 = edge_route_lcb(s_dec, f_dec)
+        if success:
+            cur.execute(
+                "UPDATE edges SET fail_count=0, hit_count=hit_count+1, updated_at=?, "
+                "succ_decayed=?, fail_decayed=?, wilson95_lcb=?, beta_lcb90=? "
+                "WHERE src_state_id=? AND intent_key=?",
+                (now, s_dec, f_dec, w95, b90, src_state_id, intent_key),
+            )
+        else:
+            cur.execute(
+                "UPDATE edges SET fail_count=fail_count+1, confidence=MAX(0.1, confidence*0.7), updated_at=?, "
+                "succ_decayed=?, fail_decayed=?, wilson95_lcb=?, beta_lcb90=? "
+                "WHERE src_state_id=? AND intent_key=?",
+                (now, s_dec, f_dec, w95, b90, src_state_id, intent_key),
+            )
         self.conn.commit()
 
+    def record_edge_success(self, src_state_id: int, intent_key: str) -> None:
+        self._update_edge_decay(src_state_id, intent_key, success=True)
+
     def record_edge_failure(self, src_state_id: int, intent_key: str) -> None:
-        cur = self.conn.cursor()
-        cur.execute(
-            "UPDATE edges SET fail_count=fail_count+1, confidence=MAX(0.1, confidence*0.7), updated_at=? "
-            "WHERE src_state_id=? AND intent_key=?",
-            (time.time(), src_state_id, intent_key),
-        )
-        self.conn.commit()
+        self._update_edge_decay(src_state_id, intent_key, success=False)
 
     def lookup_edge(
         self, src_state_id: int, intent_key: str, skip_demoted: bool = True
@@ -209,7 +395,61 @@ class SQLiteUTG:
             confidence=float(row["confidence"]),
             hit_count=int(row["hit_count"]),
             fail_count=int(row["fail_count"]),
+            edge_class=str(row["edge_class"] or "STATIC_NAV") if "edge_class" in row.keys() else "STATIC_NAV",
+            is_mse=bool(row["is_mse"]) if "is_mse" in row.keys() else False,
+            slot_schema=row["slot_schema"] if "slot_schema" in row.keys() else None,
+            succ_decayed=float(row["succ_decayed"] or 0.0) if "succ_decayed" in row.keys() else 0.0,
+            fail_decayed=float(row["fail_decayed"] or 0.0) if "fail_decayed" in row.keys() else 0.0,
+            wilson95_lcb=float(row["wilson95_lcb"] or 0.0) if "wilson95_lcb" in row.keys() else 0.0,
+            beta_lcb90=float(row["beta_lcb90"] or 0.0) if "beta_lcb90" in row.keys() else 0.0,
+            updated_at=float(row["updated_at"] or 0.0) if "updated_at" in row.keys() else 0.0,
         )
+
+    def record_trace_staging(
+        self,
+        session_id: str,
+        step_idx: int,
+        package: str,
+        activity: str,
+        intent_key: str,
+        action: str,
+        layer_used: str,
+        success: bool,
+        state_changed: bool,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        cur = self.conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO trace_staging (
+                session_id, step_idx, package, activity, intent_key, action,
+                layer_used, success, state_changed, params_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                session_id,
+                int(step_idx),
+                package,
+                activity,
+                intent_key,
+                action,
+                layer_used,
+                1 if success else 0,
+                1 if state_changed else 0,
+                json.dumps(params or {}, ensure_ascii=False),
+                time.time(),
+            ),
+        )
+        self.conn.commit()
+        return int(cur.lastrowid)
+
+    def list_staging_traces(self, limit: int = 200) -> List[Dict[str, Any]]:
+        cur = self.conn.cursor()
+        rows = cur.execute(
+            "SELECT * FROM trace_staging ORDER BY id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def export_utg_snapshot(self, package: Optional[str] = None) -> Dict[str, Any]:
         """Export portable UTG snapshot (no local autoincrement IDs)."""

@@ -1,7 +1,7 @@
 """Fast image hashing, 8x12 block grid differencing, and luma statistics."""
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
@@ -73,3 +73,58 @@ def compute_body_luma_stats(image: np.ndarray, margin_ratio: float = 0.05) -> Tu
     m = max(0, int(round(h * margin_ratio)))
     body = gray[m : max(m + 1, h - m), :]
     return float(np.var(body)), float(np.mean(body))
+
+
+_POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+
+
+def compute_grid_sig_384(frame_bgr: np.ndarray) -> bytes:
+    """Compute 384-bit (48B) 24x16 grid signature comparing each cell >= global mean."""
+    gray = to_gray(frame_bgr)
+    small = cv2.resize(gray, (16, 24), interpolation=cv2.INTER_AREA)
+    mean_val = float(small.mean())
+    bits = (small >= mean_val).astype(np.uint8).reshape(-1)
+    return np.packbits(bits).tobytes()
+
+
+def masked_hamming_ratio(
+    sig_a: bytes,
+    sig_b: bytes,
+    mask_static: Optional[bytes] = None,
+) -> float:
+    """Vectorized masked Hamming distance ratio in [0.0, 1.0] over 48-byte (384-bit) signatures."""
+    if len(sig_a) != 48 or len(sig_b) != 48:
+        raise ValueError(f"Expected 48-byte signatures, got {len(sig_a)} and {len(sig_b)}")
+    a = np.frombuffer(sig_a, dtype=np.uint8)
+    b = np.frombuffer(sig_b, dtype=np.uint8)
+    if mask_static is None:
+        diff = int(_POPCOUNT_LUT[np.bitwise_xor(a, b)].sum())
+        return diff / 384.0
+    if len(mask_static) != 48:
+        raise ValueError(f"Expected 48-byte mask_static, got {len(mask_static)}")
+    m = np.frombuffer(mask_static, dtype=np.uint8)
+    diff = int(_POPCOUNT_LUT[np.bitwise_and(np.bitwise_xor(a, b), m)].sum())
+    denom = max(1, int(_POPCOUNT_LUT[m].sum()))
+    return diff / float(denom)
+
+
+def compute_static_mask_from_frames(
+    frames: Sequence[np.ndarray],
+    var_percentile: float = 65.0,
+) -> Tuple[bytes, bytes]:
+    """Compute (mask_static_384 [48B], wgrid_quant [384B]) from a sequence of frames."""
+    if not frames:
+        return b"\xff" * 48, bytes([255] * 384)
+    grids = np.stack(
+        [cv2.resize(to_gray(f), (16, 24), interpolation=cv2.INTER_AREA).astype(np.float32) for f in frames],
+        axis=0,
+    )
+    var_map = np.var(grids, axis=0).reshape(-1)
+    thresh = max(15.0, float(np.percentile(var_map, var_percentile)))
+    static_bits = (var_map <= thresh).astype(np.uint8)
+    mask_bytes = np.packbits(static_bits).tobytes()
+
+    max_var = max(1e-6, float(var_map.max()))
+    importance = np.clip(1.0 - (var_map / max_var), 0.0, 1.0)
+    wgrid_quant = np.round(importance * 255.0).astype(np.uint8).tobytes()
+    return mask_bytes, wgrid_quant

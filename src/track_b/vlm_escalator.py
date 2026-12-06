@@ -6,7 +6,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -28,7 +28,7 @@ SYSTEM_PROMPT_NO_COT = (
     "Output ONLY one compact JSON object matching: "
     '{"action":"tap|long_press|swipe|back|home|enter|input|wait|done","xy":[0..1000,0..1000],"conf":0.0..1.0} '
     '(optional "xy2":[0..1000,0..1000] for swipe, optional "text":"..." for input, '
-    'optional "duration_ms":600 for long_press/wait/swipe)'
+    'optional "duration_ms":600 for long_press/wait/swipe, optional "hint_applicable":true|false)'
 )
 
 
@@ -90,6 +90,8 @@ def parse_vlm_action_details(text: str) -> Dict[str, Any]:
         keycode = max(0, int(data.get("keycode", 0)))
     except (TypeError, ValueError):
         keycode = 0
+    raw_ha = data.get("hint_applicable", None)
+    hint_applicable: Optional[bool] = None if raw_ha is None else bool(raw_ha)
     return {
         "action": action,
         "point": pt,
@@ -98,6 +100,7 @@ def parse_vlm_action_details(text: str) -> Dict[str, Any]:
         "conf": conf,
         "duration_ms": duration_ms,
         "keycode": keycode,
+        "hint_applicable": hint_applicable,
     }
 
 
@@ -173,12 +176,20 @@ class VLMEscalator:
         model = os.environ.get(f"{prefix}_MODEL", "").strip()
         return OpenAICompatBackend(base_url=base_url, api_key=api_key, model=model)
 
+    def sparse_context_reset(self, tam_summary: str, failed_blacklist: Sequence[str]) -> None:
+        self.history_summaries.clear()
+        if tam_summary:
+            self.history_summaries.append(f"[TAM] {tam_summary}")
+        if failed_blacklist:
+            self.history_summaries.append("[Blacklist] " + "; ".join(str(x) for x in failed_blacklist[-6:]))
+
     def build_messages(
         self,
         task_prompt: str,
         image_bgr: np.ndarray,
         blacklisted_points: Optional[List[NormPoint]] = None,
         is_zoom: bool = False,
+        soft_prior_text: str = "",
     ) -> List[Dict[str, Any]]:
         """Build messages with text-only history + single lossless current frame (no image stacking)."""
         msgs: List[Dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT_NO_COT}]
@@ -192,12 +203,13 @@ class VLMEscalator:
             bl_note = f" Avoid blacklisted [0..1000] points: {coords}."
 
         zoom_note = " [1/2 ZOOMED CROP: locate exact center inside this crop]" if is_zoom else ""
+        prior_note = f" {soft_prior_text}" if soft_prior_text else ""
         b64 = encode_png_base64(image_bgr)
         msgs.append(
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": f"Goal: {task_prompt}.{bl_note}{zoom_note}"},
+                    {"type": "text", "text": f"Goal: {task_prompt}.{bl_note}{prior_note}{zoom_note}"},
                     {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
                 ],
             }
@@ -210,9 +222,16 @@ class VLMEscalator:
         frame_bgr: np.ndarray,
         tier: str = "l15",
         blacklisted_points: Optional[List[NormPoint]] = None,
+        soft_prior_text: str = "",
     ) -> ActionSpec:
         backend = self.l15_backend if tier == "l15" else self.l2_backend
-        msgs = self.build_messages(task_prompt, frame_bgr, blacklisted_points=blacklisted_points, is_zoom=False)
+        msgs = self.build_messages(
+            task_prompt,
+            frame_bgr,
+            blacklisted_points=blacklisted_points,
+            is_zoom=False,
+            soft_prior_text=soft_prior_text,
+        )
         raw = backend.complete(msgs, frame_bgr, False)
         details = parse_vlm_action_details(raw)
         action, pt, conf = details["action"], details["point"], details["conf"]
@@ -256,7 +275,7 @@ class VLMEscalator:
             conf=conf,
             source_layer=tier,
             reason=task_prompt,
-            meta={"zoom_refined": zoom_refined},
+            meta={"zoom_refined": zoom_refined, "hint_applicable": details.get("hint_applicable")},
             duration_ms=duration_ms,
             keycode=keycode,
         )

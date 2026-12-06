@@ -176,10 +176,68 @@ def main() -> None:
             shell.close()
         tmp_dir.cleanup()
 
+    v30_p95 = bench_v30_hot_path_500_nodes()
+
     print("-" * 78)
     print(f"Track A P95 = {track_a_p95:.3f}ms (target <= 45.0ms): {'PASS' if track_a_p95 <= 45.0 else 'FAIL'}")
     print(f"Track A Policy P95 = {policy_p95:.3f}ms (target <= 45.0ms): {'PASS' if policy_p95 <= 45.0 else 'FAIL'}")
     print(f"Shell-Main P95 = {shell_p95:.3f}ms (target < 5.0ms): {'PASS' if shell_p95 < 5.0 else 'FAIL'}")
+    print(f"v3.0 500-Node Hot Path P95 = {v30_p95:.3f}ms (target < 5.0ms): {'PASS' if v30_p95 < 5.0 else 'FAIL'}")
+    assert v30_p95 < 5.0, f"v3.0 500-node hot path P95 too high: {v30_p95:.3f}ms"
+
+
+def bench_v30_hot_path_500_nodes(n_nodes: int = 500, n_iters: int = 100) -> float:
+    import tempfile
+    from src.common.imaging import compute_grid_sig_384
+    from src.common.types import NormPoint
+    from src.shell.controller import ShellContext, ShellController
+    from src.shell.stats import edge_route_lcb
+    from src.track_b.l1_utg import SQLiteUTG
+
+    tmp_dir = tempfile.TemporaryDirectory()
+    db_path = os.path.join(tmp_dir.name, "bench_v30.db")
+    utg = SQLiteUTG(db_path)
+    shell = ShellController(conn=utg.conn)
+    try:
+        frame = np.zeros((240, 120, 3), dtype=np.uint8)
+        sig = compute_grid_sig_384(frame)
+        mask = b"\xff" * 48
+        for i in range(n_nodes):
+            utg.upsert_state(
+                "com.bench.app",
+                f"Act{i % 10}",
+                i,
+                grid_sig_384=sig,
+                mask_static_384=mask,
+            )
+        ctx = ShellContext(
+            package="com.bench.app",
+            activity="Act0",
+            app_version="3.0",
+            device_id="dev0",
+            orientation_bucket="portrait",
+            skeleton_hash="00000000",
+        )
+        pt = NormPoint(0.5, 0.5)
+
+        def _hot_step() -> None:
+            utg.match_state_detailed("com.bench.app", "Act0", 0, grid_sig_384=sig)
+            shell.transform_tap(pt, "tap_0", ctx)
+            edge_route_lcb(12.0, 1.0)
+
+        times_ms = []
+        for _ in range(n_iters):
+            t0 = time.perf_counter()
+            _hot_step()
+            times_ms.append((time.perf_counter() - t0) * 1000.0)
+        p50 = float(np.percentile(times_ms, 50))
+        p95 = float(np.percentile(times_ms, 95))
+        p99 = float(np.percentile(times_ms, 99))
+        print(f"{'9. v3.0 500-Node Hot Path':36s} | P50={p50:6.3f}ms | P95={p95:6.3f}ms | P99={p99:6.3f}ms")
+        return p95
+    finally:
+        utg.close()
+        tmp_dir.cleanup()
 
 
 if __name__ == "__main__":
