@@ -373,8 +373,8 @@ class ShellController:
             "route_stats": route_out,
         }
 
-    def import_memory(self, data: Any) -> Dict[str, int]:
-        return self.store.import_snapshot(self.sanitize_snapshot(data))
+    def import_memory(self, data: Any, commit: bool = True) -> Dict[str, int]:
+        return self.store.import_snapshot(self.sanitize_snapshot(data), commit=commit)
 
     def reset_memory(self, package: Optional[str] = None) -> Dict[str, int]:
         return self.store.reset_memory(package=package)

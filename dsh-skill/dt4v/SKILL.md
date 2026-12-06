@@ -8,6 +8,22 @@ description: 通过 DT-4V（双轨四层超低延迟 Android 视觉操控引擎�
 - **项目目录**：优先在当前仓库根目录（如 Windows 下项目目录、DSH 容器 `/root/workspace/dt-4v` 或 Termux `~/dt-4v`）执行。
 - **Python 解释器**：若存在 `.venv`，优先使用 `.venv/Scripts/python.exe`（Windows）或 `.venv/bin/python`（Linux/Android）；否则使用 `python3` / `python`。
 
+## 0. 当前对话接管（不另配模型）
+当用户希望使用当前对话的 AI 操控时，优先由 AI 看实时截图、决定单步动作，通过 `tools.agent_step` 调用 L0；这条路径不调用 Python VLM、不读取其他模型账号凭据。它不是插件面板中 `do/auto` 的自主模式，也不经过 Track B UTG 学习。
+
+1. 用 `adb devices -l` 确认已授权且在线的准确设备 serial。端口可能变化，不能照抄历史值；配对、调试权限等安全确认交给用户，不绕过原生确认。
+2. 在项目目录创建 `artifacts/`（若尚不存在），给每次观察/动作选不重复的 PNG 名称；示例中 `SERIAL` 替换为本次在线设备。
+   ```bash
+   .venv/bin/python -m tools.agent_step observe --transport adb --serial SERIAL --out artifacts/before.png
+   ```
+3. 用图像读取工具实际查看返回 PNG，核对前台应用、浮窗、目标和坐标。敏感、含密码/验证码、支付、发送/删除、设置权限或没把握的步骤停下交给用户。SafetyGuard 只做部分包名/关键词检查，不能代替 AI 判断；不要把私人截图作为成果公开。
+4. 只对刚观察的画面提交一次动作：
+   ```bash
+   .venv/bin/python -m tools.agent_step act tap --transport adb --serial SERIAL --observation artifacts/before.png.json --x 100 --y 200 --description '真实描述可见目标' --out artifacts/after.png
+   ```
+   仅支持 `tap`、`back`、`home`；后两者不传 `--x/--y`。坐标是返回 PNG 的像素，不是原生屏幕像素。观察有效期 90 秒；校验设备、前台、尺寸、黑屏及图像变化，Home 固定系统键仅豁免图像哈希匹配，仍检查其他条件。
+5. 观察令牌一旦用于注入即被单次消费，失败也不删除 `.consumed` 标记、不重放未知动作。`injected: null` 表示可能部分注入；`injected: true` 也不证明业务成功。`verification: observed` 只说明有注入后的新帧，可能仍处于动画；重新 observe 并读图/核对前台确认结果，不因首帧未变而再点一次。`injected: false` 的前置拒绝要按原因重新观察后另作判断。
+
 ## 1. 常用命令
 - **探测设备 / scrcpy / Shizuku / 缺失依赖诊断**：
   ```bash
@@ -43,6 +59,9 @@ description: 通过 DT-4V（双轨四层超低延迟 Android 视觉操控引擎�
   python3 -m src.cli tree distill --db dt4v_utg.db
   python3 -m src.cli tree skills --db dt4v_utg.db
   python3 -m src.cli do "打开显示与亮度" --strict-l1
+  python3 -m src.cli tree export-delta --out delta.json --since-ts 0
+  python3 -m src.cli tree apply-delta --in delta.json
+  python3 bench/eval_replay.py
   python3 tools/crop_roi.py --live --detect-hsv --export-policy flows/my_policy.yaml
   python3 bench/bench_latency.py
   pytest tests/ -v

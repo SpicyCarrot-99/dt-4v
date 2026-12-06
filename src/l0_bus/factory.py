@@ -12,6 +12,7 @@ from src.l0_bus.shizuku_bus import (
     find_rish_executable,
     is_android_host,
     is_app_process_accessible,
+    probe_shizuku_environment,
 )
 from src.l0_bus.touch_injector import ScrcpyTouchInjector
 
@@ -21,7 +22,10 @@ def resolve_transport(mode: str = "auto") -> str:
     if m in ("adb", "shizuku"):
         return m
     if is_android_host() and is_app_process_accessible() and find_rish_executable():
-        return "shizuku"
+        # A visible app_process/rish does not imply it can run inside proot.
+        # Only prefer Shizuku after a successful shell identity probe.
+        if probe_shizuku_environment().get("rish_ready"):
+            return "shizuku"
     return "adb"
 
 

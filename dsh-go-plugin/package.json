@@ -1,6 +1,6 @@
 {
   "name": "local-dt4v",
-  "version": "0.1.0",
+  "version": "3.1.0",
   "description": "dsh-go native plugin to control Android devices via DT-4V (probe, run YAML flows, snapshot, benchmark).",
   "license": "MIT",
   "private": true,

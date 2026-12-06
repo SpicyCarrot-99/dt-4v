@@ -1,15 +1,23 @@
 """Track B Runner: Intent Shortcut -> L1 UTG/ROI Reflex -> L1.5 Local VLM -> L2 Cloud VLM."""
 from __future__ import annotations
 
+from collections import deque
 import hashlib
+import math
 import time
 import uuid
-from typing import Any, Callable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
+import cv2
 import numpy as np
 
 from src.common.coords import NormBox, NormPoint
-from src.common.imaging import compute_grid_sig_384, compute_phash64, hamming_distance
+from src.common.imaging import (
+    compute_grid_sig_384,
+    compute_phash64,
+    compute_static_mask_from_frames,
+    hamming_distance,
+)
 from src.common.tracer import SessionTracer
 from src.common.types import ActionSpec, ActionType, ExecutionStepResult, ForegroundApp
 from src.guardrails.anti_oscillation import AntiOscillationGuard
@@ -80,6 +88,7 @@ class TrackBRunner:
         self.enable_soft_priors = bool(enable_soft_priors)
         self.stage_traces = bool(stage_traces)
         self.skill_store = SkillCardStore(self.utg.conn)
+        self._state_frame_samples: Dict[Tuple[str, str], Deque[np.ndarray]] = {}
         self.reset_session()
 
     def reset_session(self, goal: str = "") -> None:
@@ -209,19 +218,36 @@ class TrackBRunner:
                     if edge is not None and edge.norm_xy is not None:
                         l1_allowed = not (edge.edge_class == "PARAM_DYNAMIC" or edge.is_mse)
                         if l1_allowed and self.strict_l1_gate:
-                            p_route = min(edge.wilson95_lcb, edge.beta_lcb90)
-                            n_eff = edge.succ_decayed + edge.fail_decayed
-                            l1_allowed = (
-                                classify_route_track(
-                                    d_masked=d_masked,
-                                    p_route=p_route,
-                                    n_eff=n_eff,
-                                    edge_class=edge.edge_class,
-                                    is_mse=edge.is_mse,
-                                    l1_locked=False,
+                            mech = getattr(self.utg, "last_match_mechanism", "masked_384")
+                            if mech != "masked_384" or not math.isfinite(d_masked):
+                                l1_allowed = False
+                            else:
+                                p_route = min(edge.wilson95_lcb, edge.beta_lcb90)
+                                n_eff = edge.succ_decayed + edge.fail_decayed
+                                l1_allowed = (
+                                    classify_route_track(
+                                        d_masked=d_masked,
+                                        p_route=p_route,
+                                        n_eff=n_eff,
+                                        edge_class=edge.edge_class,
+                                        is_mse=edge.is_mse,
+                                        l1_locked=False,
+                                    )
+                                    == "L1_REFLEX"
                                 )
-                                == "L1_REFLEX"
-                            )
+                        ap = edge.action_params or {}
+                        end_pt: Optional[NormPoint] = None
+                        dur_ms = int(ap.get("duration_ms", 0) or 0)
+                        kcode = int(ap.get("keycode", 0) or 0)
+                        if l1_allowed and edge.action == "swipe":
+                            ex, ey = ap.get("end_x"), ap.get("end_y")
+                            if ex is None or ey is None or not (0.0 <= float(ex) <= 1.0 and 0.0 <= float(ey) <= 1.0):
+                                l1_allowed = False
+                            else:
+                                end_pt = NormPoint(float(ex), float(ey))
+                                dur_ms = dur_ms or 250
+                        elif l1_allowed and edge.action == "keyevent" and kcode <= 0:
+                            l1_allowed = False
                         if l1_allowed and not self.anti_osc.is_blacklisted(before_phash, edge.norm_xy):
                             pt = edge.norm_xy
                             if edge.anchor_roi is not None and (anchor_texts or edge.anchor_text):
@@ -233,6 +259,9 @@ class TrackBRunner:
                                 ActionSpec(
                                     action=ActionType(edge.action),
                                     point=pt,
+                                    end_point=end_pt,
+                                    duration_ms=dur_ms,
+                                    keycode=kcode,
                                     conf=edge.confidence,
                                     source_layer="l1_utg",
                                     roi=edge.anchor_roi,
@@ -272,7 +301,7 @@ class TrackBRunner:
             hints = self.skill_store.retrieve_step_hints(
                 fg.package, fg.activity, f"{intent_key} {prompt}", max_hints=2, only_certified=True
             )
-            matched_skill_ids = [h.skill_id for h in hints]
+            matched_skill_ids = list(dict.fromkeys(h.skill_id for h in hints))
             parts = [h.format_text() for h in hints]
             tam_str = self._tam_progress.format_summary()
             if tam_str:
@@ -334,6 +363,8 @@ class TrackBRunner:
             return
         try:
             self.tracer.record_step(
+                session_uuid=self._session_uuid,
+                step_idx=self._step_counter,
                 intent_key=intent_key,
                 prompt=prompt,
                 package=fg.package if fg else "",
@@ -588,10 +619,11 @@ class TrackBRunner:
                     self.utg.record_edge_failure(int(utg_sid), intent_key)
                     self._l1_session_locked.add(int(utg_sid))
 
-            # Soft Prior falsification bookkeeping
+            # Soft Prior falsification bookkeeping (deduplicated per observation)
             if spec.meta and spec.meta.get("hint_applicable") is False:
-                for sid in spec.meta.get("matched_skill_ids") or []:
-                    self.skill_store.record_falsification(str(sid))
+                obs_id = f"{self._session_uuid}:{self._step_counter}:{attempt}"
+                for sid in dict.fromkeys(str(s) for s in (spec.meta.get("matched_skill_ids") or [])):
+                    self.skill_store.record_falsification(sid, observation_id=obs_id)
 
             # P_route online tier outcome learning
             total_shell_ms += _tier_rec(state_changed)
@@ -648,15 +680,48 @@ class TrackBRunner:
                     self.vlm.sparse_context_reset(self._tam_progress.format_summary(), self._recent_failed_actions)
                     self._consecutive_stalls = 0
 
-            # Write back new UTG state & edge on verified success (only meaningful coordinate actions)
+            # Write back new UTG state & edge on verified success (with real 384-bit sig & multi-frame static mask)
             if (
                 state_changed
                 and layer_used in ("l1_roi_anchor", "l15", "l2")
                 and spec.action in _UTG_WRITEBACK_ACTIONS
                 and spec.point is not None
             ):
-                src_id = self.utg.upsert_state(fg.package, fg.activity, before_phash)
-                dst_id = self.utg.upsert_state(after_fg.package, after_fg.activity, after_phash)
+                before_sig = compute_grid_sig_384(first_frame)
+                after_sig = compute_grid_sig_384(after_frame)
+                s_key = (fg.package, fg.activity)
+                sample_buf = self._state_frame_samples.setdefault(s_key, deque(maxlen=4))
+                sample_buf.append(cv2.resize(first_frame, (160, 120), interpolation=cv2.INTER_AREA))
+                mask_static: Optional[bytes] = None
+                wgrid_q: Optional[bytes] = None
+                if len(sample_buf) >= 2:
+                    mask_static, wgrid_q = compute_static_mask_from_frames(list(sample_buf))
+                src_id = self.utg.upsert_state(
+                    fg.package,
+                    fg.activity,
+                    before_phash,
+                    grid_sig_384=before_sig,
+                    mask_static_384=mask_static,
+                    wgrid_quant=wgrid_q,
+                )
+                dst_id = self.utg.upsert_state(
+                    after_fg.package,
+                    after_fg.activity,
+                    after_phash,
+                    grid_sig_384=after_sig,
+                )
+                action_params: Dict[str, Any] = {}
+                if spec.action == ActionType.SWIPE and spec.end_point is not None:
+                    action_params = {
+                        "end_x": float(spec.end_point.x),
+                        "end_y": float(spec.end_point.y),
+                        "duration_ms": int(spec.duration_ms or 250),
+                    }
+                elif spec.action == ActionType.KEYEVENT and spec.keycode > 0:
+                    action_params = {"keycode": int(spec.keycode)}
+                is_param = (sanitize_pii_text(intent_key) != intent_key) or (sanitize_pii_text(prompt) != prompt)
+                edge_cls = "PARAM_DYNAMIC" if is_param else "STATIC_NAV"
+                is_mse_edge = spec.action in (ActionType.INPUT, ActionType.KEYEVENT)
                 self.utg.upsert_edge(
                     src_state_id=src_id,
                     intent_key=intent_key,
@@ -666,6 +731,9 @@ class TrackBRunner:
                     anchor_text=anchor_text_joined,
                     dst_state_id=dst_id,
                     confidence=spec.conf,
+                    edge_class=edge_cls,
+                    is_mse=is_mse_edge,
+                    action_params=action_params or None,
                 )
 
             if state_changed or attempt >= max_recovery_attempts:

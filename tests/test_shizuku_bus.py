@@ -14,12 +14,18 @@ def test_resolve_transport_auto_pc_vs_android(monkeypatch) -> None:
     monkeypatch.setattr(factory, "is_android_host", lambda: False)
     monkeypatch.setattr(factory, "is_app_process_accessible", lambda: False)
     monkeypatch.setattr(factory, "find_rish_executable", lambda: "")
+    monkeypatch.setattr(factory, "probe_shizuku_environment", lambda: {"rish_ready": True})
     assert factory.resolve_transport("auto") == "adb"
 
     monkeypatch.setattr(factory, "is_android_host", lambda: True)
     monkeypatch.setattr(factory, "is_app_process_accessible", lambda: True)
     monkeypatch.setattr(factory, "find_rish_executable", lambda: "/data/local/tmp/rish")
     assert factory.resolve_transport("auto") == "shizuku"
+
+    # proot can expose both paths while Android's dynamic linker still fails.
+    monkeypatch.setattr(factory, "probe_shizuku_environment", lambda: {"rish_ready": False})
+    assert factory.resolve_transport("auto") == "adb"
+    assert factory.resolve_transport("shizuku") == "shizuku"
 
     monkeypatch.setattr(factory, "is_app_process_accessible", lambda: False)
     assert factory.resolve_transport("auto") == "adb"

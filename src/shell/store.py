@@ -625,8 +625,8 @@ class ShellMemoryStore:
             "route_stats": routes,
         }
 
-    def import_snapshot(self, sanitized: Dict[str, Any]) -> Dict[str, int]:
-        """Import an already validated/sanitized snapshot in ONE transaction."""
+    def import_snapshot(self, sanitized: Dict[str, Any], commit: bool = True) -> Dict[str, int]:
+        """Import an already validated/sanitized snapshot in ONE transaction (or caller SAVEPOINT)."""
         geo = list(sanitized.get("geo_calibrations", []))
         samples = list(sanitized.get("geo_samples", []))
         grids = list(sanitized.get("grid_weights", []))
@@ -700,9 +700,11 @@ class ShellMemoryStore:
                         float(r["alpha_succ"]), float(r["beta_fail"]), int(r["probe_counter"]), float(r["updated_at"]),
                     ),
                 )
-            self.conn.commit()
+            if commit:
+                self.conn.commit()
         except Exception:
-            self.conn.rollback()
+            if commit:
+                self.conn.rollback()
             raise
         finally:
             self._geo_cache.clear()

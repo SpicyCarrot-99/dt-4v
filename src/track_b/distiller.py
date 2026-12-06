@@ -74,12 +74,23 @@ def prune_trace_steps(steps: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return pruned
 
 
+def _compute_intent_cluster(pruned_steps: Sequence[Dict[str, Any]]) -> str:
+    parts: List[str] = []
+    for st in pruned_steps[:3]:
+        pst = parameterize_action(st)
+        act = str(pst.get("action") or "tap").lower().strip()
+        raw = str(pst.get("intent_key") or pst.get("prompt") or "").lower()
+        tokens = [t for t in re.findall(r"[a-z0-9_]+", raw) if t not in ("the", "a", "an", "to", "for", "and", "or")]
+        parts.append(f"{act}:{'_'.join(tokens[:4])}")
+    return "|".join(parts) or "default"
+
+
 def induce_skill_cards(
     traces_by_session: Dict[str, List[Dict[str, Any]]],
     n_min: int = 2,
 ) -> List[SkillCard]:
     """Induce candidate SkillCards from >= n_min distinct sessions."""
-    buckets: Dict[Tuple[str, str], List[Tuple[str, List[Dict[str, Any]], List[str]]]] = {}
+    buckets: Dict[Tuple[str, str, str], List[Tuple[str, List[Dict[str, Any]], List[str]]]] = {}
     for sess_id, raw_steps in traces_by_session.items():
         if not raw_steps:
             continue
@@ -93,11 +104,12 @@ def induce_skill_cards(
             continue
         pkg = str(pruned[0].get("package") or "unknown")
         act = str(pruned[0].get("activity") or "")
-        buckets.setdefault((pkg, act), []).append((sess_id, pruned, tips))
+        cluster = _compute_intent_cluster(pruned)
+        buckets.setdefault((pkg, act, cluster), []).append((sess_id, pruned, tips))
 
     cards: List[SkillCard] = []
     now = time.time()
-    for (pkg, act), entries in buckets.items():
+    for (pkg, act, cluster), entries in buckets.items():
         distinct_sessions = {e[0] for e in entries}
         if len(distinct_sessions) < max(1, int(n_min)):
             continue
@@ -130,7 +142,7 @@ def induce_skill_cards(
             )
 
         sig = hashlib.blake2b(
-            f"{pkg}|{act}|{'->'.join(s.intent_key for s in skill_steps)}".encode("utf-8"),
+            f"{pkg}|{act}|{cluster}|{'->'.join(s.intent_key for s in skill_steps)}".encode("utf-8"),
             digest_size=6,
         ).hexdigest()
         cards.append(
@@ -138,7 +150,7 @@ def induce_skill_cards(
                 skill_id=f"sk_{sig}",
                 package=pkg,
                 activity=act,
-                title=f"{pkg.split('.')[-1]}:{act or 'flow'}",
+                title=f"{pkg.split('.')[-1]}:{act or 'flow'}:{cluster[:28]}",
                 description=f"Induced from {len(distinct_sessions)} sessions ({len(skill_steps)} steps)",
                 steps=skill_steps,
                 support_sessions=len(distinct_sessions),
@@ -162,10 +174,10 @@ def fgse_evaluate_candidate(
     beta: float = 0.05,
 ) -> Dict[str, Any]:
     """Falsification-Gated Skill Evaluation (FGSE)."""
-    t_rate = (sum(1 for x in transfer_cases if x) / len(transfer_cases)) if transfer_cases else 1.0
+    t_rate = (sum(1 for x in transfer_cases if x) / len(transfer_cases)) if transfer_cases else 0.0
     f_rate = (sum(1 for x in falsification_cases if x) / len(falsification_cases)) if falsification_cases else 0.0
     r_rate = (sum(1 for x in regression_cases if x) / len(regression_cases)) if regression_cases else 0.0
-    passed = (t_rate >= float(eta)) and (f_rate <= float(delta)) and (r_rate <= float(beta))
+    passed = bool(transfer_cases) and (t_rate >= float(eta)) and (f_rate <= float(delta)) and (r_rate <= float(beta))
     card.fgse_passed = bool(passed)
     return {
         "passed": bool(passed),
@@ -197,6 +209,51 @@ def mdl_compress_skills(cards: List[SkillCard], rho: float = 0.9) -> List[SkillC
     return kept
 
 
+def _build_fgse_suites(
+    card: SkillCard,
+    traces_by_session: Dict[str, List[Dict[str, Any]]],
+    existing_cards: Sequence[SkillCard],
+) -> Tuple[List[bool], List[bool], List[bool]]:
+    """Build transfer, falsification, and regression suites from session traces and existing certified cards."""
+    card_intents = {s.intent_key for s in card.steps}
+    transfer_cases: List[bool] = []
+    falsification_cases: List[bool] = []
+    for raw_steps in traces_by_session.values():
+        if not raw_steps:
+            continue
+        pkg = str(raw_steps[0].get("package") or "unknown")
+        if pkg != card.package:
+            continue
+        matching = [st for st in raw_steps if str(st.get("intent_key") or "") in card_intents]
+        if not matching:
+            continue
+        all_ok = all(bool(st.get("success", False)) for st in matching)
+        transfer_cases.append(all_ok)
+        falsification_cases.append(not all_ok)
+
+    regression_cases: List[bool] = []
+    for ex in existing_cards:
+        if ex.skill_id == card.skill_id or ex.package != card.package:
+            continue
+        ex_intents = {s.intent_key for s in ex.steps}
+        conflict = bool(card_intents and ex_intents and card_intents == ex_intents and ex.falsified_count >= 3)
+        regression_cases.append(conflict)
+    return transfer_cases, falsification_cases, regression_cases
+
+
+def _step_dedupe_key(st: Dict[str, Any]) -> Tuple[int, str, str]:
+    idx = int(st.get("step_idx") if st.get("step_idx") is not None else st.get("step_index", 0))
+    return (idx, str(st.get("intent_key") or ""), str(st.get("action") or ""))
+
+
+def _trace_fingerprint(steps: Sequence[Dict[str, Any]]) -> str:
+    parts = [
+        f"{st.get('package','')}|{st.get('activity','')}|{st.get('intent_key','')}|{st.get('action','')}|{st.get('prompt','')}"
+        for st in steps
+    ]
+    return hashlib.blake2b("\n".join(parts).encode("utf-8"), digest_size=8).hexdigest()
+
+
 def run_offline_distillation(
     utg: Any,
     trace_jsonl_path: Optional[str] = None,
@@ -205,6 +262,17 @@ def run_offline_distillation(
 ) -> Dict[str, Any]:
     """Run offline distillation from trace_staging + optional trace.jsonl into SkillCardStore."""
     traces_by_session: Dict[str, List[Dict[str, Any]]] = {}
+    seen_steps: Dict[str, set[Tuple[int, str, str]]] = {}
+    deduped_sessions = 0
+
+    def _add_step(sid: str, row: Dict[str, Any]) -> None:
+        key = _step_dedupe_key(row)
+        bucket = seen_steps.setdefault(sid, set())
+        if key in bucket:
+            return
+        bucket.add(key)
+        traces_by_session.setdefault(sid, []).append(row)
+
     if hasattr(utg, "list_staging_traces"):
         for row in utg.list_staging_traces(limit=max_nodes_per_bucket):
             sid = str(row.get("session_id") or row.get("session_uuid") or "default")
@@ -217,9 +285,12 @@ def run_offline_distillation(
                         row = {**row, "prompt": pdict.get("prompt", "")}
                     except Exception:
                         pass
-            traces_by_session.setdefault(sid, []).append(row)
+            _add_step(sid, row)
+
+    existing_fps = {_trace_fingerprint(sorted(v, key=lambda r: (int(r.get("step_idx", 0)), int(r.get("id", 0))))) for v in traces_by_session.values()}
 
     if trace_jsonl_path and os.path.isfile(trace_jsonl_path):
+        anon_records: List[Dict[str, Any]] = []
         with open(trace_jsonl_path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -227,27 +298,100 @@ def run_offline_distillation(
                     continue
                 try:
                     rec = json.loads(line)
-                    sid = str(rec.get("session_uuid") or f"jsonl:{os.path.basename(trace_jsonl_path)}")
-                    traces_by_session.setdefault(sid, []).append(rec)
                 except ValueError:
                     continue
+                if "step_idx" not in rec and "step_index" in rec:
+                    try:
+                        rec = {**rec, "step_idx": max(0, int(rec["step_index"]) - 1)}
+                    except Exception:
+                        pass
+                raw_sid = rec.get("session_uuid") or rec.get("session_id")
+                if raw_sid:
+                    sid = str(raw_sid)
+                    existed = sid in traces_by_session
+                    _add_step(sid, rec)
+                    if existed:
+                        deduped_sessions += 1
+                else:
+                    anon_records.append(rec)
+        if anon_records:
+            fp = _trace_fingerprint(anon_records)
+            if fp in existing_fps:
+                deduped_sessions += 1
+            else:
+                existing_fps.add(fp)
+                anon_sid = f"anon:{fp}"
+                for rec in anon_records:
+                    _add_step(anon_sid, rec)
 
-    for sid in traces_by_session:
-        traces_by_session[sid].sort(key=lambda r: (int(r.get("step_idx", 0)), int(r.get("id", 0))))
-
-    candidates = induce_skill_cards(traces_by_session, n_min=n_min)
-    for c in candidates:
-        # Default FGSE pass for multi-session induced skills when no external suite is supplied
-        fgse_evaluate_candidate(c, transfer_cases=[True], falsification_cases=[False], regression_cases=[False])
-    compressed = mdl_compress_skills(candidates)
+    session_max_ts: Dict[str, float] = {}
+    for sid, rows in traces_by_session.items():
+        rows.sort(key=lambda r: (int(r.get("step_idx", 0)), int(r.get("id", 0))))
+        session_max_ts[sid] = max(
+            (float(r.get("created_at") or r.get("timestamp") or 0.0) for r in rows),
+            default=0.0,
+        )
 
     store = SkillCardStore(utg.conn)
+    all_existing = {c.skill_id: c for c in store.list_skill_cards(only_certified=False)}
+    existing_certified = [c for c in all_existing.values() if c.fgse_passed]
+    candidates = induce_skill_cards(traces_by_session, n_min=n_min)
+    passed_cards: List[SkillCard] = []
+    revalidated_ids: set[str] = set()
+    fgse_rejected = 0
+    revoked_preserved = 0
+    min_req = max(1, int(n_min))
+
+    for c in candidates:
+        prev = all_existing.get(c.skill_id)
+        is_revoked = prev is not None and (prev.falsified_count >= 3 or prev.revoked_at > 0.0)
+        if is_revoked:
+            cutoff = float(prev.revoked_at or prev.updated_at or 0.0)
+            fresh_traces = {
+                sid: rows
+                for sid, rows in traces_by_session.items()
+                if session_max_ts.get(sid, 0.0) > cutoff
+            }
+            t_cases, f_cases, r_cases = _build_fgse_suites(c, fresh_traces, existing_certified)
+            if len(t_cases) < min_req:
+                revoked_preserved += 1
+                fgse_rejected += 1
+                continue
+            res = fgse_evaluate_candidate(c, transfer_cases=t_cases, falsification_cases=f_cases, regression_cases=r_cases)
+            if res["passed"]:
+                c.falsified_count = 0
+                c.revoked_at = 0.0
+                revalidated_ids.add(c.skill_id)
+                passed_cards.append(c)
+            else:
+                revoked_preserved += 1
+                fgse_rejected += 1
+        else:
+            t_cases, f_cases, r_cases = _build_fgse_suites(c, traces_by_session, existing_certified)
+            if len(t_cases) < min_req:
+                fgse_rejected += 1
+                continue
+            res = fgse_evaluate_candidate(c, transfer_cases=t_cases, falsification_cases=f_cases, regression_cases=r_cases)
+            if res["passed"]:
+                passed_cards.append(c)
+            else:
+                fgse_rejected += 1
+
+    compressed = mdl_compress_skills(passed_cards)
     for c in compressed:
-        store.upsert_skill_card(c)
+        store.upsert_skill_card(c, allow_clear_revocation=(c.skill_id in revalidated_ids))
+
+    states_pruned = 0
+    if hasattr(utg, "prune_inactive_states"):
+        states_pruned = int(utg.prune_inactive_states(max_nodes_per_bucket=max_nodes_per_bucket))
 
     return {
         "sessions_seen": len(traces_by_session),
         "candidates_induced": len(candidates),
+        "fgse_rejected": fgse_rejected,
+        "revoked_preserved": revoked_preserved,
+        "deduped_sessions": deduped_sessions,
         "skills_stored": len(compressed),
+        "states_pruned": states_pruned,
         "skill_ids": [c.skill_id for c in compressed],
     }

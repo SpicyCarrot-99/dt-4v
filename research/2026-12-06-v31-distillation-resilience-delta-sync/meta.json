@@ -1,0 +1,12 @@
+{
+  "version": "v3.1",
+  "date": "2026-12-06",
+  "baseline_commit": "1f4d7c0",
+  "source": "code_audit_and_web_research",
+  "pillars": [
+    "real_fgse_and_intent_clustering",
+    "l0_reconnect_and_screen_inset_probes",
+    "atomic_delta_bundles_with_sha256_savepoint",
+    "offline_replay_eval_and_dsh_v31_parity"
+  ]
+}

@@ -79,6 +79,48 @@ def normalize_device_serial(raw: str) -> str:
     return val
 
 
+def parse_screen_on_from_dumpsys(out: str) -> bool:
+    """Parse screen-on state from dumpsys power/display output (fail-open True on empty/unknown)."""
+    text = out or ""
+    if re.search(r"mWakefulness=Asleep|mWakefulness=Dozing|Display Power:\s*state=OFF|mScreenOn=false", text, re.IGNORECASE):
+        return False
+    if re.search(r"mWakefulness=Awake|Display Power:\s*state=ON|mScreenOn=true", text, re.IGNORECASE):
+        return True
+    return True
+
+
+def parse_safe_insets_from_dumpsys(
+    out: str,
+    screen_w: int = 1080,
+    screen_h: int = 2400,
+) -> Tuple[float, float, float, float]:
+    """Parse DisplayCutout and status/navigation bar insets into normalized (top, bottom, left, right) in [0.0, 0.25]."""
+    text = out or ""
+    w = max(1, int(screen_w))
+    h = max(1, int(screen_h))
+    top_px = bottom_px = left_px = right_px = 0
+
+    m_cut = re.search(r"DisplayCutout\{insets=Rect\((\d+),\s*(\d+)\s*-\s*(\d+),\s*(\d+)\)", text)
+    if m_cut:
+        left_px = max(left_px, int(m_cut.group(1)))
+        top_px = max(top_px, int(m_cut.group(2)))
+        right_px = max(right_px, int(m_cut.group(3)))
+        bottom_px = max(bottom_px, int(m_cut.group(4)))
+
+    for m_bar in re.finditer(r"(statusBars|navigationBars)[^\n]*frame=\[(\d+),(\d+)\]\[(\d+),(\d+)\]", text):
+        kind = m_bar.group(1)
+        l, t, r, b = int(m_bar.group(2)), int(m_bar.group(3)), int(m_bar.group(4)), int(m_bar.group(5))
+        if kind == "statusBars":
+            top_px = max(top_px, b - t)
+        elif kind == "navigationBars":
+            bottom_px = max(bottom_px, b - t)
+
+    def _clamp(px: int, denom: int) -> float:
+        return round(max(0.0, min(0.25, px / float(denom))), 6)
+
+    return (_clamp(top_px, h), _clamp(bottom_px, h), _clamp(left_px, w), _clamp(right_px, w))
+
+
 class AdbProtocolBridge(ProtocolBus):
     """Non-hot-path protocol bridge for Intent shortcuts and foreground app queries."""
 
@@ -171,3 +213,15 @@ class AdbProtocolBridge(ProtocolBus):
         dev = normalize_device_serial(out)
         self._device_id_cache = (dev, now)
         return dev
+
+    def is_screen_on(self) -> bool:
+        out = self._adb_shell("dumpsys", "power", timeout=3.0)
+        return parse_screen_on_from_dumpsys(out)
+
+    def get_safe_area_insets(
+        self,
+        screen_w: int = 1080,
+        screen_h: int = 2400,
+    ) -> Tuple[float, float, float, float]:
+        out = self._adb_shell("dumpsys", "window", "displays", timeout=3.0)
+        return parse_safe_insets_from_dumpsys(out, screen_w=screen_w, screen_h=screen_h)

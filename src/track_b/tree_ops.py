@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import hmac
 import json
 import os
 from typing import Any, Dict, List, Optional
@@ -9,6 +11,94 @@ from typing import Any, Dict, List, Optional
 from src.shell.controller import ShellController
 from src.track_b.l1_utg import SQLiteUTG
 from src.track_b.skill_cards import SkillCard, SkillCardStore, SkillStep
+
+_SKILL_CARD_FIELDS = {f.name for f in dataclasses.fields(SkillCard)}
+_SKILL_STEP_FIELDS = {f.name for f in dataclasses.fields(SkillStep)}
+
+
+def _parse_and_validate_skill_cards(raw_cards: Any) -> List[SkillCard]:
+    """Strictly validate and parse skill_cards entries before any DB mutation."""
+    if raw_cards is None:
+        return []
+    if not isinstance(raw_cards, list):
+        raise ValueError("Invalid bundle: 'skill_cards' must be a list")
+    parsed: List[SkillCard] = []
+    for idx, item in enumerate(raw_cards):
+        if not isinstance(item, dict) or not item.get("skill_id") or not item.get("package"):
+            raise ValueError(f"Invalid bundle: malformed skill_card entry at index {idx}")
+        unknown_card_keys = set(item.keys()) - _SKILL_CARD_FIELDS
+        if unknown_card_keys:
+            raise ValueError(f"Invalid bundle: unknown SkillCard field(s) {sorted(unknown_card_keys)}")
+        raw_steps = item.get("steps")
+        if raw_steps is None:
+            raw_steps = []
+        if not isinstance(raw_steps, list):
+            raise ValueError(f"Invalid bundle: skill_cards[{idx}].steps must be a list")
+        steps: List[SkillStep] = []
+        for s_idx, s in enumerate(raw_steps):
+            if isinstance(s, SkillStep):
+                steps.append(s)
+                continue
+            if not isinstance(s, dict):
+                raise ValueError(f"Invalid bundle: skill_cards[{idx}].steps[{s_idx}] must be a dict")
+            unknown_step_keys = set(s.keys()) - _SKILL_STEP_FIELDS
+            if unknown_step_keys:
+                raise ValueError(f"Invalid bundle: unknown SkillStep field(s) {sorted(unknown_step_keys)}")
+            try:
+                steps.append(SkillStep(**s))
+            except Exception as exc:
+                raise ValueError(f"Invalid bundle: malformed SkillStep at [{idx}][{s_idx}]: {exc}") from exc
+        card_kwargs = {k: v for k, v in item.items() if k != "steps"}
+        try:
+            parsed.append(SkillCard(steps=steps, **card_kwargs))
+        except Exception as exc:
+            raise ValueError(f"Invalid bundle: malformed SkillCard at [{idx}]: {exc}") from exc
+    return parsed
+
+
+def _apply_bundle_atomic(
+    utg: SQLiteUTG,
+    shell: Optional[ShellController],
+    utg_snap: Dict[str, Any],
+    shell_snap: Any,
+    raw_cards: Any,
+) -> Dict[str, Any]:
+    """Pre-validate all sections and commit UTG + SkillCards + Shell atomically."""
+    if not isinstance(utg_snap, dict):
+        raise ValueError("Invalid bundle: 'utg' snapshot must be a dict")
+    parsed_cards = _parse_and_validate_skill_cards(raw_cards)
+    sanitized_shell: Optional[Dict[str, Any]] = None
+    if shell is not None and shell_snap is not None:
+        sanitized_shell = shell.sanitize_snapshot(shell_snap)
+
+    store = SkillCardStore(utg.conn)
+    same_conn = shell is not None and sanitized_shell is not None and (shell.store.conn is utg.conn)
+    utg.conn.execute("SAVEPOINT dt4v_bundle_apply")
+    if shell is not None and sanitized_shell is not None and not same_conn:
+        shell.store.conn.execute("SAVEPOINT dt4v_shell_apply")
+    try:
+        utg_stats = utg.merge_utg_snapshot(utg_snap, commit=False)
+        for card in parsed_cards:
+            store.upsert_skill_card(card, commit=False)
+        shell_stats: Optional[Dict[str, Any]] = None
+        if shell is not None and sanitized_shell is not None:
+            shell_stats = shell.store.import_snapshot(sanitized_shell, commit=False)
+        if shell is not None and sanitized_shell is not None and not same_conn:
+            shell.store.conn.execute("RELEASE SAVEPOINT dt4v_shell_apply")
+            shell.store.conn.commit()
+        utg.conn.execute("RELEASE SAVEPOINT dt4v_bundle_apply")
+        utg.conn.commit()
+    except Exception:
+        if shell is not None and sanitized_shell is not None and not same_conn:
+            try:
+                shell.store.conn.execute("ROLLBACK TO SAVEPOINT dt4v_shell_apply")
+                shell.store.conn.execute("RELEASE SAVEPOINT dt4v_shell_apply")
+            except Exception:
+                pass
+        utg.conn.execute("ROLLBACK TO SAVEPOINT dt4v_bundle_apply")
+        utg.conn.execute("RELEASE SAVEPOINT dt4v_bundle_apply")
+        raise
+    return {"utg": utg_stats, "shell": shell_stats, "skill_cards_merged": len(parsed_cards)}
 
 
 def export_base_bundle(
@@ -33,35 +123,78 @@ def merge_base_bundle(
     shell: Optional[ShellController],
     bundle: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Validate and merge a Base bundle into the target UTG and optional ShellController."""
+    """Validate and atomically merge a Base bundle into the target UTG and optional ShellController."""
     if not isinstance(bundle, dict) or bundle.get("schema_version") != 1:
         raise ValueError("Invalid base bundle: schema_version must be 1")
+    return _apply_bundle_atomic(
+        utg,
+        shell,
+        bundle.get("utg"),
+        bundle.get("shell"),
+        bundle.get("skill_cards"),
+    )
+
+
+def compute_bundle_checksum(bundle: Dict[str, Any]) -> str:
+    payload = {k: v for k, v in bundle.items() if k != "checksum"}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def export_delta_bundle(
+    utg: SQLiteUTG,
+    shell: Optional[ShellController],
+    since_ts: float = 0.0,
+    package: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Export a checksummed delta bundle containing changes since `since_ts`."""
+    store = SkillCardStore(utg.conn)
+    cards = [
+        dataclasses.asdict(c)
+        for c in store.list_skill_cards(package=package, only_certified=False)
+        if float(c.updated_at) >= float(since_ts)
+    ]
+    bundle: Dict[str, Any] = {
+        "schema_version": 1,
+        "delta": True,
+        "since_ts": float(since_ts),
+        "utg": utg.export_delta_snapshot(since_ts=since_ts, package=package),
+        "shell": shell.export_memory(package=package) if shell is not None else None,
+        "skill_cards": cards,
+    }
+    bundle["checksum"] = compute_bundle_checksum(bundle)
+    return bundle
+
+
+def apply_delta_bundle(
+    utg: SQLiteUTG,
+    shell: Optional[ShellController],
+    bundle: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Verify checksum and atomically apply a delta bundle using SQLite SAVEPOINT."""
+    if not isinstance(bundle, dict) or bundle.get("schema_version") != 1 or bundle.get("delta") is not True:
+        raise ValueError("Invalid delta bundle: schema_version must be 1 and delta must be True")
+    checksum = bundle.get("checksum")
+    if not isinstance(checksum, str) or not checksum:
+        raise ValueError("Invalid delta bundle: missing checksum")
+    expected = compute_bundle_checksum(bundle)
+    if not hmac.compare_digest(checksum, expected):
+        raise ValueError("Invalid delta bundle: checksum mismatch")
+
     utg_snap = bundle.get("utg")
     if not isinstance(utg_snap, dict):
-        raise ValueError("Invalid base bundle: 'utg' snapshot must be a dict")
+        raise ValueError("Invalid delta bundle: 'utg' snapshot must be a dict")
+    skill_cards_raw = bundle.get("skill_cards") or []
+    if not isinstance(skill_cards_raw, list):
+        raise ValueError("Invalid delta bundle: 'skill_cards' must be a list")
 
-    utg_stats = utg.merge_utg_snapshot(utg_snap)
-    shell_stats: Optional[Dict[str, Any]] = None
-    shell_snap = bundle.get("shell")
-    if shell is not None and shell_snap is not None:
-        shell_stats = shell.import_memory(shell_snap)
-
-    skill_cards_merged = 0
-    raw_cards = bundle.get("skill_cards")
-    if isinstance(raw_cards, list) and raw_cards:
-        store = SkillCardStore(utg.conn)
-        for item in raw_cards:
-            if not isinstance(item, dict) or not item.get("skill_id"):
-                continue
-            steps = [
-                SkillStep(**s) if isinstance(s, dict) else s
-                for s in (item.get("steps") or [])
-            ]
-            card_kwargs = {k: v for k, v in item.items() if k != "steps"}
-            store.upsert_skill_card(SkillCard(steps=steps, **card_kwargs))
-            skill_cards_merged += 1
-
-    return {"utg": utg_stats, "shell": shell_stats, "skill_cards_merged": skill_cards_merged}
+    return _apply_bundle_atomic(
+        utg,
+        shell,
+        utg_snap,
+        bundle.get("shell"),
+        skill_cards_raw,
+    )
 
 
 def _read_trace_stats(trace_jsonl_path: Optional[str], package: Optional[str] = None) -> Dict[str, Any]:

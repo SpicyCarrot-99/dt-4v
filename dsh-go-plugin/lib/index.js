@@ -75,11 +75,24 @@ function isTrackAPolicyYaml(filePath, filename) {
   }
 }
 
+function isSeedManifestYaml(filePath, filename) {
+  try {
+    const content = readFileSync(filePath, 'utf8')
+    return /^seeds\s*:/m.test(content) && !/^steps\s*:/m.test(content)
+  } catch {
+    return /seed/i.test(filename)
+  }
+}
+
 function listFlows(home) {
   const flowsDir = join(home, 'flows')
   try {
     const files = readdirSync(flowsDir)
-      .filter((f) => (f.endsWith('.yaml') || f.endsWith('.yml')) && !isTrackAPolicyYaml(join(flowsDir, f), f))
+      .filter((f) => {
+        if (!(f.endsWith('.yaml') || f.endsWith('.yml'))) return false
+        const fp = join(flowsDir, f)
+        return !isTrackAPolicyYaml(fp, f) && !isSeedManifestYaml(fp, f)
+      })
       .slice(0, 24)
     if (files.length > 0) {
       return files.map((f) => ({ label: f, value: `flows/${f}` }))
@@ -118,6 +131,7 @@ const shared = (() => {
     mock: Boolean(saved.mock ?? false),
     humanize: Boolean(saved.humanize ?? true),
     saveTrace: Boolean(saved.saveTrace ?? false),
+    strictL1: Boolean(saved.strictL1 ?? false),
     deviceSummary: '未探测（点「探测设备」刷新）',
     fgSummary: '—',
     previewImage: '',
@@ -179,11 +193,16 @@ function probeAsync(signal) {
             ? `Shizuku 就绪 (${info.shizuku?.uid_info || 'shell'})`
             : `ADB: ${devs} · scrcpy ${info.scrcpy_version || '未安装'}`
           const decLabel = info.decoder_ready === false ? ' · 解码器缺失' : ''
-          const vlmLabel = (info.vlm_l15_configured || info.vlm_l2_configured) ? 'VLM 已配置' : 'VLM 未配置'
-          shared.deviceSummary = `${transLabel}${decLabel} · ${vlmLabel}`
+          const stepCap = info.capabilities?.agent_step
+          const stepLabel = stepCap === 'ready' ? '单步桥就绪' : (stepCap === 'available_after_connect' ? '连机后可用单步桥' : '单步桥未就绪')
+          const vlmLabel = (info.vlm_l15_configured || info.vlm_l2_configured) ? '独立VLM已配置' : '独立VLM未配置'
+          shared.deviceSummary = `${transLabel}${decLabel} · ${stepLabel} · ${vlmLabel}`
           shared.fgSummary = info.foreground_app || (info.setup_hint && info.setup_hint !== 'ready' ? info.setup_hint : '—')
           shared.error = ''
-          resolvePromise({ ok: true })
+          resolvePromise({
+            ok: true,
+            patch: { deviceSummary: shared.deviceSummary, fgSummary: shared.fgSummary },
+          })
         } catch {
           shared.error = '探测输出解析失败'
           resolvePromise({ ok: false })
@@ -441,6 +460,12 @@ function buildView(caps) {
         onChange: 'toggleSaveTrace',
       },
       {
+        type: 'toggle',
+        label: zh ? '严格 L1 保守门控 (--strict-l1)' : 'Strict L1 Gate (--strict-l1)',
+        value: { $: 'data.strictL1' },
+        onChange: 'toggleStrictL1',
+      },
+      {
         type: 'select',
         label: zh ? 'Track A 策略 (YAML)' : 'Track A Policy (YAML)',
         value: { $: 'data.policy' },
@@ -462,6 +487,14 @@ function buildView(caps) {
           { label: zh ? '运行 Track A 策略' : 'Run Track A', action: 'runPolicy', icon: 'play' },
           { label: zh ? 'Shell 状态' : 'Shell Status', action: 'shellStatus', icon: 'info' },
           { label: zh ? '重置 Shell' : 'Reset Shell', action: 'requestShellReset', icon: 'warning' },
+        ],
+      },
+      {
+        type: 'actions',
+        items: [
+          { label: zh ? 'Base 探索' : 'Explore Base', action: 'runExplore', icon: 'workflow' },
+          { label: zh ? '离线蒸馏' : 'Distill Skills', action: 'runDistill', icon: 'refresh' },
+          { label: zh ? '对话接管' : 'Chat Handoff', action: 'chatHandoff', icon: 'paste' },
         ],
       },
     ],
@@ -516,6 +549,7 @@ export function apply(ctx) {
             mock: shared.mock,
             humanize: shared.humanize,
             saveTrace: shared.saveTrace,
+            strictL1: shared.strictL1,
             previewImage: shared.previewImage,
             pct,
             statusLabel,
@@ -602,11 +636,23 @@ export function apply(ctx) {
           saveSettings({ saveTrace: shared.saveTrace })
           return { toast: shared.saveTrace ? '已开启步骤留痕 (traces/latest)' : '已关闭步骤留痕' }
         },
+        toggleStrictL1: (scope, event) => {
+          const raw = readEventValue(event)
+          shared.strictL1 = typeof raw === 'boolean' ? raw : !shared.strictL1
+          saveSettings({ strictL1: shared.strictL1 })
+          return { toast: shared.strictL1 ? '已开启严格 L1 门控' : '已关闭严格 L1 门控' }
+        },
         probe: () => ({
           pending: { label: '正在探测设备…', timeoutMs: 20_000 },
           result: async (signal) => {
             const res = await probeAsync(signal)
-            return { toast: res.ok ? '设备探测完成' : (shared.error || '探测失败'), refresh: true }
+            return {
+              toast: res.ok ? '设备探测完成' : (shared.error || '探测失败'),
+              patch: {
+                deviceSummary: shared.deviceSummary,
+                fgSummary: shared.fgSummary,
+              },
+            }
           },
         }),
         runGoal: (scope) => {
@@ -618,6 +664,7 @@ export function apply(ctx) {
           if (shared.serial) args.push('--serial', shared.serial)
           if (!shared.humanize) args.push('--no-humanize')
           if (shared.saveTrace) args.push('--trace-dir', 'traces/latest')
+          if (shared.strictL1) args.push('--strict-l1')
           startCliTask(args, `执行指令：${goal.slice(0, 24)}`)
           return { toast: '已启动指令执行', refresh: true }
         },
@@ -627,6 +674,7 @@ export function apply(ctx) {
           if (shared.serial) args.push('--serial', shared.serial)
           if (!shared.humanize) args.push('--no-humanize')
           if (shared.saveTrace) args.push('--trace-dir', 'traces/latest')
+          if (shared.strictL1) args.push('--strict-l1')
           startCliTask(args, `运行流程 ${shared.flow}`)
           return { toast: '已启动 DT-4V 流程', refresh: true }
         },
@@ -651,7 +699,10 @@ export function apply(ctx) {
           pending: { label: '正在查询 Shell 状态…', timeoutMs: 20_000 },
           result: async (signal) => {
             const res = await shellStatusAsync(signal)
-            return { toast: res.summary, refresh: true }
+            return {
+              toast: res.summary,
+              patch: { recentLog: shared.log.slice(-8) },
+            }
           },
         }),
         requestShellReset: () => {
@@ -661,6 +712,33 @@ export function apply(ctx) {
             appendConfirmFlag: false,
           }
           return { toast: '请点击上方「确认放行敏感操作」完成重置', refresh: true }
+        },
+        runExplore: () => {
+          const args = ['-m', 'src.cli', 'explore', '--seeds', 'flows/base_seeds.example.yaml', '--rounds', '1', '--transport', shared.transport || 'auto']
+          if (shared.mock) args.push('--mock')
+          if (shared.serial) args.push('--serial', shared.serial)
+          if (shared.strictL1) args.push('--strict-l1')
+          startCliTask(args, 'Base 自动探索')
+          return { toast: '已启动 Base 探索', refresh: true }
+        },
+        runDistill: () => {
+          startCliTask(['-m', 'src.cli', 'tree', 'distill'], '离线蒸馏 Skill Cards')
+          return { toast: '已启动离线蒸馏', refresh: true }
+        },
+        chatHandoff: (scope) => {
+          const key = keyOf(scope)
+          const goal = String(drafts.get(key) ?? shared.goal ?? '').trim() || '请查看当前手机画面并执行下一步'
+          const serialFlag = shared.serial ? ` --serial ${shared.serial}` : ''
+          const transportFlag = shared.transport && shared.transport !== 'auto' ? shared.transport : 'adb'
+          const promptText = [
+            `请使用当前对话模型与 dt4v 受保护单步桥 (tools.agent_step) 完成手机任务：${goal}`,
+            `先执行 observe：.venv/bin/python -m tools.agent_step observe --transport ${transportFlag}${serialFlag} --out artifacts/step_before.png`,
+            '读图核对前台与安全边界后，再提交单次 tap/back/home；不要索要额外 VLM API Key。',
+          ].join('\n')
+          return {
+            insert: promptText.slice(0, MAX_INSERT),
+            toast: '已将对话接管指令放入输入框（请核对后手动发送）',
+          }
         },
         runSnap: () => {
           const args = ['-m', 'src.cli', 'snapshot', '--out', 'snapshot.png', '--preview-b64', '--transport', shared.transport || 'auto']

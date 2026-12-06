@@ -386,6 +386,9 @@ class ScrcpyVideoPipe(VideoSource):
         adb_path: Optional[str] = None,
         server_path: Optional[str] = None,
         server_version: Optional[str] = None,
+        auto_reconnect: bool = False,
+        max_reconnect_attempts: int = 3,
+        reconnect_backoff_s: float = 0.5,
     ) -> None:
         self.serial = serial
         self.max_size = max_size
@@ -413,6 +416,11 @@ class ScrcpyVideoPipe(VideoSource):
         self._log_thread: Optional[threading.Thread] = None
         self._ctrl_drain_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self.auto_reconnect = bool(auto_reconnect)
+        self.max_reconnect_attempts = max(0, int(max_reconnect_attempts))
+        self.reconnect_backoff_s = max(0.0, float(reconnect_backoff_s))
+        self.reconnect_count: int = 0
+        self._reconnect_hook: Optional[Callable[[], bool]] = None
         self._scid = f"{random.randint(1, 0x7FFFFFFF):08x}"
         self.server_logs: Deque[str] = deque(maxlen=50)
         self.last_error: str = ""
@@ -573,10 +581,51 @@ class ScrcpyVideoPipe(VideoSource):
         self._reader_thread = threading.Thread(target=self._read_loop, name="dt4v-scrcpy-video", daemon=True)
         self._reader_thread.start()
 
+    def _reconnect_stream(self) -> bool:
+        if self._reconnect_hook is not None:
+            return bool(self._reconnect_hook())
+        for sock in (self._video_sock, self._control_sock):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        self._video_sock = None
+        self._control_sock = None
+        if self._server_proc is not None:
+            try:
+                self._server_proc.terminate()
+            except Exception:
+                pass
+            self._server_proc = None
+        if not self.adb_path or not self.server_path:
+            return False
+        try:
+            _run_cmd(self._adb_cmd("forward", "--remove", f"tcp:{self.local_port}"), timeout=2.0)
+            self._launch_server_and_connect()
+            return self._video_sock is not None
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            return False
+
+    def _attempt_reconnect(self) -> bool:
+        for attempt in range(self.max_reconnect_attempts):
+            if self._stop_event.is_set():
+                return False
+            delay = self.reconnect_backoff_s * (2 ** attempt)
+            if delay > 0 and self._stop_event.wait(delay):
+                return False
+            if self._reconnect_stream():
+                self.reconnect_count += 1
+                return True
+        return False
+
     def _read_loop(self) -> None:
         assert self._video_sock is not None
         while not self._stop_event.is_set():
             try:
+                if self._video_sock is None:
+                    raise RuntimeError("video socket is closed")
                 header = _recv_exact(self._video_sock, 12)
                 pts_flags, size = struct.unpack(">QI", header)
                 if self._is_v5_stream:
@@ -596,6 +645,8 @@ class ScrcpyVideoPipe(VideoSource):
             except Exception as exc:
                 if not self._stop_event.is_set():
                     self.last_error = f"{type(exc).__name__}: {exc}"
+                    if self.auto_reconnect and self._attempt_reconnect():
+                        continue
                 break
 
     def stop(self) -> None:

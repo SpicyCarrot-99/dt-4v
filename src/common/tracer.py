@@ -70,6 +70,8 @@ class SessionTracer:
     def record_step(
         self,
         *,
+        session_uuid: str = "",
+        step_idx: Optional[int] = None,
         intent_key: str = "",
         prompt: str = "",
         package: str = "",
@@ -100,7 +102,9 @@ class SessionTracer:
             before_name = self._save_image(before_frame, f"step_{idx:03d}_before.jpg", raw, ex)
             after_name = self._save_image(after_frame, f"step_{idx:03d}_after.jpg")
             rec: Dict[str, Any] = {
+                "session_uuid": str(session_uuid or ""),
                 "step_index": idx,
+                "step_idx": int(step_idx) if step_idx is not None else (idx - 1),
                 "timestamp": time.time(),
                 "intent_key": intent_key,
                 "prompt": prompt,

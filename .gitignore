@@ -11,3 +11,5 @@ snapshot.png
 scrcpy-server
 traces/
 dt4v_ci_trace/
+# Local phone screenshots and single-use observation tokens may contain private data.
+artifacts/

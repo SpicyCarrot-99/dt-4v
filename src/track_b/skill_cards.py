@@ -36,6 +36,7 @@ class SkillCard:
     mdl_gain: float = 0.0
     created_at: float = 0.0
     updated_at: float = 0.0
+    revoked_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -79,18 +80,19 @@ class SkillCardStore:
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.conn = conn
 
-    def upsert_skill_card(self, card: SkillCard) -> None:
+    def upsert_skill_card(
+        self,
+        card: SkillCard,
+        commit: bool = True,
+        allow_clear_revocation: bool = False,
+    ) -> None:
         now = time.time()
         updated = card.updated_at or now
         tips = [s.tip for s in card.steps if s.tip]
         preconds = {"description": card.description, "mdl_gain": card.mdl_gain}
         cur = self.conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO skill_cards
-            (skill_id, package, activity, intent_pattern, preconditions_json, tips_json,
-             fgse_passed, falsified_count, support_sessions, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        if allow_clear_revocation:
+            conflict_clause = """
             ON CONFLICT(skill_id) DO UPDATE SET
                 package=excluded.package,
                 activity=excluded.activity,
@@ -99,8 +101,34 @@ class SkillCardStore:
                 tips_json=excluded.tips_json,
                 fgse_passed=excluded.fgse_passed,
                 falsified_count=excluded.falsified_count,
-                support_sessions=excluded.support_sessions,
-                updated_at=excluded.updated_at
+                support_sessions=MAX(skill_cards.support_sessions, excluded.support_sessions),
+                updated_at=excluded.updated_at,
+                revoked_at=excluded.revoked_at
+            """
+        else:
+            conflict_clause = """
+            ON CONFLICT(skill_id) DO UPDATE SET
+                package=excluded.package,
+                activity=excluded.activity,
+                intent_pattern=excluded.intent_pattern,
+                preconditions_json=excluded.preconditions_json,
+                tips_json=excluded.tips_json,
+                fgse_passed=CASE
+                    WHEN skill_cards.falsified_count >= 3 OR COALESCE(skill_cards.revoked_at, 0.0) > 0.0 THEN 0
+                    ELSE excluded.fgse_passed
+                END,
+                falsified_count=MAX(skill_cards.falsified_count, excluded.falsified_count),
+                support_sessions=MAX(skill_cards.support_sessions, excluded.support_sessions),
+                updated_at=excluded.updated_at,
+                revoked_at=MAX(COALESCE(skill_cards.revoked_at, 0.0), excluded.revoked_at)
+            """
+        cur.execute(
+            f"""
+            INSERT INTO skill_cards
+            (skill_id, package, activity, intent_pattern, preconditions_json, tips_json,
+             fgse_passed, falsified_count, support_sessions, updated_at, revoked_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            {conflict_clause}
             """,
             (
                 card.skill_id,
@@ -113,6 +141,7 @@ class SkillCardStore:
                 int(card.falsified_count),
                 int(card.support_sessions),
                 float(updated),
+                float(card.revoked_at or 0.0),
             ),
         )
         cur.execute("DELETE FROM skill_steps WHERE skill_id=?", (card.skill_id,))
@@ -133,7 +162,8 @@ class SkillCardStore:
                     json.dumps({"intent_key": st.intent_key, "prompt": st.prompt_template, "tip": st.tip}, ensure_ascii=False),
                 ),
             )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     def list_skill_cards(
         self,
@@ -151,7 +181,8 @@ class SkillCardStore:
         rows = self.conn.execute(
             f"""
             SELECT skill_id, package, activity, intent_pattern, preconditions_json, tips_json,
-                   fgse_passed, falsified_count, support_sessions, updated_at
+                   fgse_passed, falsified_count, support_sessions, updated_at,
+                   COALESCE(revoked_at, 0.0)
             FROM skill_cards{where}
             ORDER BY support_sessions DESC, updated_at DESC
             """,
@@ -202,6 +233,7 @@ class SkillCardStore:
                     falsified_count=int(r[7]),
                     mdl_gain=float(preconds.get("mdl_gain", 0.0)),
                     updated_at=float(r[9]),
+                    revoked_at=float(r[10] or 0.0),
                 )
             )
         return cards
@@ -238,17 +270,37 @@ class SkillCardStore:
         scored.sort(key=lambda x: x[0], reverse=True)
         return [h for _, h in scored[: max(0, int(max_hints))]]
 
-    def record_falsification(self, skill_id: str) -> int:
+    def record_falsification(self, skill_id: str, observation_id: Optional[str] = None) -> int:
         now = time.time()
+        if observation_id:
+            cur = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO skill_falsifications (skill_id, observation_id, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (skill_id, str(observation_id), now),
+            )
+            if cur.rowcount == 0:
+                self.conn.commit()
+                row = self.conn.execute(
+                    "SELECT falsified_count FROM skill_cards WHERE skill_id=?",
+                    (skill_id,),
+                ).fetchone()
+                return int(row[0]) if row is not None else 0
+
         self.conn.execute(
             """
             UPDATE skill_cards
             SET falsified_count = falsified_count + 1,
                 fgse_passed = CASE WHEN falsified_count + 1 >= 3 THEN 0 ELSE fgse_passed END,
+                revoked_at = CASE
+                    WHEN falsified_count + 1 >= 3 AND COALESCE(revoked_at, 0.0) <= 0.0 THEN ?
+                    ELSE COALESCE(revoked_at, 0.0)
+                END,
                 updated_at = ?
             WHERE skill_id = ?
             """,
-            (now, skill_id),
+            (now, now, skill_id),
         )
         self.conn.commit()
         row = self.conn.execute(

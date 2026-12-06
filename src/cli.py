@@ -136,7 +136,7 @@ def cmd_probe() -> int:
     if rec == "shizuku" and not shizuku.get("rish_ready"):
         hints.append("Export rish & rish_shizuku.dex from Shizuku App into ~/.dsh/bin/")
     elif rec == "adb" and not rep.devices:
-        if shizuku.get("on_android") and not shizuku.get("app_process_accessible"):
+        if shizuku.get("on_android"):
             hints.append(
                 "Run bash scripts/setup_android_dsh.sh, then pair/connect via Wireless Debugging loopback: "
                 "adb pair 127.0.0.1:<pair_port> <code> && adb connect 127.0.0.1:<port>"
@@ -148,6 +148,45 @@ def cmd_probe() -> int:
     if not decoder_ready:
         hints.append("Install H.264 decoder: apt-get install -y ffmpeg (or pip install av)")
 
+    runtime_ok = len(missing_pkgs) == 0
+    if rec == "shizuku":
+        transport_cap = "ready" if shizuku.get("rish_ready") else "unavailable"
+    elif rep.devices:
+        transport_cap = "ready"
+    elif rep.adb_path:
+        transport_cap = "user_action_required"
+    else:
+        transport_cap = "unavailable"
+
+    capabilities = {
+        "runtime": "ready" if runtime_ok else "missing_dependencies",
+        "transport": transport_cap,
+        "decoder": "ready" if decoder_ready else "missing",
+        "ocr": "ready" if ocr_available else "optional_missing",
+        "agent_step": (
+            "ready"
+            if (transport_ready and (rec == "shizuku" or bool(rep.devices)))
+            else ("available_after_connect" if (runtime_ok and decoder_ready and bool(rep.scrcpy_server_path)) else "unavailable")
+        ),
+        "autonomous_vlm": "ready" if (l15_ok or l2_ok) else "not_configured",
+    }
+    capability_reasons = {
+        "runtime": "基础 Python 依赖就绪" if runtime_ok else f"缺少依赖: {', '.join(missing_pkgs)}",
+        "transport": (
+            f"{rec} 传输已连接"
+            if transport_cap == "ready"
+            else ("需要用户完成手机调试授权或无线调试配对/连接" if transport_cap == "user_action_required" else "未检测到可用 ADB/Shizuku 传输")
+        ),
+        "decoder": "H.264 解码器就绪" if decoder_ready else "缺少 PyAV 或 ffmpeg 解码器",
+        "ocr": "RapidOCR 就绪" if ocr_available else "未安装 rapidocr-onnxruntime（YAML 文本锚点受限）",
+        "agent_step": (
+            "当前对话受保护单步桥就绪"
+            if capabilities["agent_step"] == "ready"
+            else ("设备连接并完成 scrcpy-server 准备后即可使用当前对话单步桥" if capabilities["agent_step"] == "available_after_connect" else "缺少基础运行时/解码器/scrcpy-server")
+        ),
+        "autonomous_vlm": "独立 VLM 已配置" if (l15_ok or l2_ok) else "未配置 DT4V_L15_* 或 DT4V_L2_*（独立自主模式受限；不影响当前对话单步接管）",
+    }
+
     out: dict[str, Any] = dict(rep.__dict__)
     out["recommended_transport"] = rec
     out["shizuku"] = shizuku
@@ -155,6 +194,8 @@ def cmd_probe() -> int:
     out["decoder_ready"] = decoder_ready
     out["ocr_available"] = ocr_available
     out["transport_ready"] = transport_ready
+    out["capabilities"] = capabilities
+    out["capability_reasons"] = capability_reasons
     out["setup_hint"] = " | ".join(hints) if hints else "ready"
     out["vlm_l15_configured"] = l15_ok
     out["vlm_l2_configured"] = l2_ok
@@ -851,6 +892,71 @@ def cmd_tree_skills(
     return 0
 
 
+def cmd_tree_export_delta(
+    out_path: str,
+    since_ts: float = 0.0,
+    package: Optional[str] = None,
+    db_path: str = "dt4v_utg.db",
+) -> int:
+    if not os.path.exists(db_path):
+        print(f"Error: database not found: {db_path}", file=sys.stderr)
+        return 2
+    from src.shell.controller import ShellController
+    from src.track_b.l1_utg import SQLiteUTG
+    from src.track_b.tree_ops import export_delta_bundle
+
+    utg = SQLiteUTG(db_path)
+    shell = ShellController(conn=utg.conn)
+    try:
+        bundle = export_delta_bundle(utg, shell, since_ts=since_ts, package=package)
+    finally:
+        utg.close()
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(bundle, f, indent=2, ensure_ascii=False)
+    print(
+        json.dumps(
+            {
+                "exported": out_path,
+                "since_ts": since_ts,
+                "states": len(bundle.get("utg", {}).get("states", [])),
+                "edges": len(bundle.get("utg", {}).get("edges", [])),
+                "skill_cards": len(bundle.get("skill_cards", [])),
+                "checksum": bundle.get("checksum", ""),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_tree_apply_delta(in_path: str, db_path: str = "dt4v_utg.db") -> int:
+    if not os.path.exists(in_path):
+        print(f"Error: delta bundle not found: {in_path}", file=sys.stderr)
+        return 2
+    try:
+        with open(in_path, "r", encoding="utf-8") as f:
+            bundle = json.load(f)
+    except Exception as exc:
+        print(f"Error: failed to read delta bundle: {exc}", file=sys.stderr)
+        return 2
+
+    from src.shell.controller import ShellController
+    from src.track_b.l1_utg import SQLiteUTG
+    from src.track_b.tree_ops import apply_delta_bundle
+
+    utg = SQLiteUTG(db_path)
+    shell = ShellController(conn=utg.conn)
+    try:
+        stats = apply_delta_bundle(utg, shell, bundle)
+    except ValueError as exc:
+        print(f"Error: invalid delta bundle: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        utg.close()
+    print(json.dumps(stats, indent=2))
+    return 0
+
+
 def cmd_explore(
     seeds_path: Optional[str],
     goals: list[str],
@@ -1095,6 +1201,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_tr_skills.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG DB path")
     p_tr_skills.add_argument("--all", action="store_true", help="Include uncertified/revoked skills")
 
+    p_tr_exp_d = tree_sub.add_parser("export-delta", help="Export checksummed delta UTG + Shell + SkillCard bundle")
+    p_tr_exp_d.add_argument("--out", required=True, help="Output delta JSON path")
+    p_tr_exp_d.add_argument("--since-ts", type=float, default=0.0, help="Export records updated since Unix timestamp")
+    p_tr_exp_d.add_argument("--package", "-p", "--pkg", dest="package", default=None, help="Filter by package")
+    p_tr_exp_d.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG DB path")
+
+    p_tr_app_d = tree_sub.add_parser("apply-delta", help="Verify checksum and atomically apply delta bundle")
+    p_tr_app_d.add_argument("--in", dest="in_path", required=True, help="Input delta JSON path")
+    p_tr_app_d.add_argument("--db", default="dt4v_utg.db", help="Target SQLite UTG DB path")
+
     p_exp = sub.add_parser("explore", help="Run automated multi-round Base UTG + Shell exploration")
     p_exp.add_argument("--seeds", default=None, help="Path to YAML seed manifest")
     p_exp.add_argument("--goal", action="append", default=[], help="Goal string (repeatable)")
@@ -1211,6 +1327,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             return cmd_tree_distill(args.db, args.trace_jsonl, args.n_min, args.max_nodes)
         if args.tree_cmd == "skills":
             return cmd_tree_skills(args.package, args.db, args.all)
+        if args.tree_cmd == "export-delta":
+            return cmd_tree_export_delta(args.out, args.since_ts, args.package, args.db)
+        if args.tree_cmd == "apply-delta":
+            return cmd_tree_apply_delta(args.in_path, args.db)
     if args.cmd == "explore":
         return cmd_explore(
             args.seeds,
