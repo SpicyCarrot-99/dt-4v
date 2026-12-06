@@ -686,6 +686,222 @@ def cmd_shell_import(in_path: str, db_path: str) -> int:
         ctrl.close()
 
 
+def cmd_tree_status(package: Optional[str], db_path: str) -> int:
+    if not os.path.exists(db_path):
+        print(
+            json.dumps(
+                {
+                    "db_exists": False,
+                    "state_count": 0,
+                    "edge_count": 0,
+                    "active_edges": 0,
+                    "demoted_edges": 0,
+                    "packages": [],
+                },
+                indent=2,
+            )
+        )
+        return 0
+    from src.track_b.l1_utg import SQLiteUTG
+
+    utg = SQLiteUTG(db_path)
+    try:
+        summary = utg.get_utg_summary(package=package)
+        print(json.dumps({"db_exists": True, **summary}, indent=2))
+        return 0
+    finally:
+        utg.close()
+
+
+def cmd_tree_export(out_path: str, package: Optional[str], db_path: str) -> int:
+    if not os.path.exists(db_path):
+        print(f"Error: database not found: {db_path}", file=sys.stderr)
+        return 2
+    from src.shell.controller import ShellController
+    from src.track_b.l1_utg import SQLiteUTG
+    from src.track_b.tree_ops import export_base_bundle
+
+    utg = SQLiteUTG(db_path)
+    shell = ShellController(conn=utg.conn)
+    try:
+        bundle = export_base_bundle(utg, shell, package=package)
+    finally:
+        utg.close()
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(bundle, f, indent=2, allow_nan=False)
+    utg_snap = bundle.get("utg", {})
+    print(
+        json.dumps(
+            {
+                "out": out_path,
+                "states": len(utg_snap.get("states", [])),
+                "edges": len(utg_snap.get("edges", [])),
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_tree_merge(in_path: str, db_path: str) -> int:
+    try:
+        with open(in_path, "r", encoding="utf-8") as f:
+            bundle = json.load(f)
+    except (OSError, ValueError) as exc:
+        print(f"Error: cannot read bundle: {exc}", file=sys.stderr)
+        return 2
+    from src.shell.controller import ShellController
+    from src.track_b.l1_utg import SQLiteUTG
+    from src.track_b.tree_ops import merge_base_bundle
+
+    utg = SQLiteUTG(db_path)
+    shell = ShellController(conn=utg.conn)
+    try:
+        try:
+            merged = merge_base_bundle(utg, shell, bundle)
+        except ValueError as exc:
+            print(f"Error: invalid bundle: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps({"merged": merged}, indent=2))
+        return 0
+    finally:
+        utg.close()
+
+
+def cmd_tree_summarize(
+    db_path: str,
+    trace_dir: Optional[str],
+    out_md: Optional[str],
+    package: Optional[str],
+) -> int:
+    if not os.path.exists(db_path):
+        print(f"Error: database not found: {db_path}", file=sys.stderr)
+        return 2
+    from src.shell.controller import ShellController
+    from src.track_b.l1_utg import SQLiteUTG
+    from src.track_b.tree_ops import format_tree_summary_markdown, summarize_base_tree
+
+    trace_jsonl = os.path.join(trace_dir, "trace.jsonl") if trace_dir else None
+    utg = SQLiteUTG(db_path)
+    shell = ShellController(conn=utg.conn)
+    try:
+        summary = summarize_base_tree(utg, shell=shell, trace_jsonl_path=trace_jsonl, package=package)
+    finally:
+        utg.close()
+    md = format_tree_summary_markdown(summary)
+    if out_md:
+        with open(out_md, "w", encoding="utf-8") as f:
+            f.write(md)
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+def cmd_explore(
+    seeds_path: Optional[str],
+    goals: list[str],
+    rounds: int,
+    max_steps: int,
+    db_path: str,
+    trace_dir: Optional[str],
+    out_bundle: Optional[str],
+    out_md: Optional[str],
+    mock: bool,
+    allow_mock_vlm: bool,
+    serial: Optional[str],
+    transport: str,
+    no_shell: bool,
+) -> int:
+    import yaml
+    from src.l0_bus.factory import create_l0_bus
+    from src.shell.controller import ShellController
+    from src.track_b.l1_utg import SQLiteUTG
+    from src.track_b.runner import TrackBRunner
+    from src.track_b.tree_ops import export_base_bundle, format_tree_summary_markdown, summarize_base_tree
+
+    seed_goals = list(goals)
+    seed_flows: list[str] = []
+    if seeds_path:
+        with open(seeds_path, "r", encoding="utf-8") as f:
+            manifest = yaml.safe_load(f) or {}
+        seed_goals.extend(str(g) for g in manifest.get("seeds", []) if str(g).strip())
+        seed_flows.extend(str(fl) for fl in manifest.get("flows", []) if str(fl).strip())
+
+    utg = SQLiteUTG(db_path)
+    tracer = _make_tracer(trace_dir)
+    total_steps = 0
+    try:
+        if mock:
+            video, touch, proto = _make_mock_bus()
+            runner = TrackBRunner(
+                video,
+                touch,
+                proto,
+                utg,
+                humanize=False,
+                allow_mock_vlm=True,
+                enable_shell=not no_shell,
+                tracer=tracer,
+            )
+            runner.settle.settle_s = 0.0
+            for _ in range(max(1, rounds)):
+                for g in seed_goals:
+                    total_steps += len(runner.run_goal(g, max_steps=max_steps))
+                for fl in seed_flows:
+                    total_steps += len(runner.run_flow(fl))
+        else:
+            video, touch, proto, resolved = create_l0_bus(transport=transport, serial=serial)
+            video.start()
+            try:
+                device_id = _resolve_stable_device_id(proto, video, serial, resolved)
+                runner = TrackBRunner(
+                    video,
+                    touch,
+                    proto,
+                    utg,
+                    humanize=True,
+                    allow_mock_vlm=allow_mock_vlm,
+                    device_id=device_id,
+                    enable_shell=not no_shell,
+                    app_version_provider=getattr(proto, "get_app_version", None),
+                    tracer=tracer,
+                )
+                for _ in range(max(1, rounds)):
+                    for g in seed_goals:
+                        total_steps += len(runner.run_goal(g, max_steps=max_steps))
+                    for fl in seed_flows:
+                        total_steps += len(runner.run_flow(fl))
+            finally:
+                video.stop()
+
+        shell = ShellController(conn=utg.conn) if not no_shell else None
+        if out_bundle:
+            bundle = export_base_bundle(utg, shell)
+            with open(out_bundle, "w", encoding="utf-8") as f:
+                json.dump(bundle, f, indent=2, allow_nan=False)
+        trace_jsonl = os.path.join(trace_dir, "trace.jsonl") if trace_dir else None
+        summary = summarize_base_tree(utg, shell=shell, trace_jsonl_path=trace_jsonl)
+        if out_md:
+            with open(out_md, "w", encoding="utf-8") as f:
+                f.write(format_tree_summary_markdown(summary))
+        print(
+            json.dumps(
+                {
+                    "rounds": max(1, rounds),
+                    "goals": len(seed_goals),
+                    "flows": len(seed_flows),
+                    "steps_executed": total_steps,
+                    "out_bundle": out_bundle,
+                    "out_md": out_md,
+                    "overview": summary.get("overview", {}),
+                },
+                indent=2,
+            )
+        )
+        return 0
+    finally:
+        utg.close()
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     load_dotenv_file()
     parser = argparse.ArgumentParser(prog="dt4v", description="DT-4V Android Vision Control Engine CLI")
@@ -786,6 +1002,43 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_sh_imp.add_argument("--in", dest="in_path", required=True, help="Input JSON file")
     p_sh_imp.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG/Shell DB path")
 
+    p_tree = sub.add_parser("tree", help="Inspect, export, merge, and summarize Base UTG + Shell trees")
+    tree_sub = p_tree.add_subparsers(dest="tree_cmd", required=True)
+
+    p_tr_status = tree_sub.add_parser("status", help="Inspect UTG tree status")
+    p_tr_status.add_argument("--package", "-p", "--pkg", dest="package", default=None, help="Filter by package")
+    p_tr_status.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG DB path")
+
+    p_tr_exp = tree_sub.add_parser("export", help="Export portable Base UTG + Shell bundle")
+    p_tr_exp.add_argument("--out", required=True, help="Output bundle JSON file")
+    p_tr_exp.add_argument("--package", "-p", "--pkg", dest="package", default=None, help="Filter by package")
+    p_tr_exp.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG DB path")
+
+    p_tr_merge = tree_sub.add_parser("merge", help="Merge a contributor Base bundle into the main tree")
+    p_tr_merge.add_argument("--in", dest="in_path", required=True, help="Input bundle JSON file")
+    p_tr_merge.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG DB path")
+
+    p_tr_sum = tree_sub.add_parser("summarize", help="Summarize Base UTG + trace + Shell into JSON/Markdown")
+    p_tr_sum.add_argument("--db", default="dt4v_utg.db", help="SQLite UTG DB path")
+    p_tr_sum.add_argument("--trace-dir", default=None, help="Optional trace directory containing trace.jsonl")
+    p_tr_sum.add_argument("--out-md", default=None, help="Optional output Markdown summary path")
+    p_tr_sum.add_argument("--package", "-p", "--pkg", dest="package", default=None, help="Filter by package")
+
+    p_exp = sub.add_parser("explore", help="Run automated multi-round Base UTG + Shell exploration")
+    p_exp.add_argument("--seeds", default=None, help="Path to YAML seed manifest")
+    p_exp.add_argument("--goal", action="append", default=[], help="Goal string (repeatable)")
+    p_exp.add_argument("--rounds", type=int, default=3, help="Number of exploration rounds")
+    p_exp.add_argument("--max-steps", type=int, default=5, help="Max steps per goal")
+    p_exp.add_argument("--db", default="dt4v_base.db", help="SQLite Base DB path")
+    p_exp.add_argument("--trace-dir", default=None, help="Optional trace directory")
+    p_exp.add_argument("--out-bundle", default=None, help="Optional output Base bundle JSON path")
+    p_exp.add_argument("--out-md", default=None, help="Optional output Base summary Markdown path")
+    p_exp.add_argument("--mock", action="store_true", help="Run offline with synthetic mock L0 bus")
+    p_exp.add_argument("--allow-mock-vlm", action="store_true", help="Allow mock VLM fallback on live device")
+    p_exp.add_argument("--serial", default=None, help="ADB device serial")
+    p_exp.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
+    p_exp.add_argument("--no-shell", action="store_true", help="Disable Shell-Main adaptive calibration")
+
     args = parser.parse_args(argv)
     if args.cmd == "probe":
         return cmd_probe()
@@ -871,6 +1124,31 @@ def main(argv: Optional[list[str]] = None) -> int:
             return cmd_shell_export(args.out, args.package, args.db)
         if args.shell_cmd == "import":
             return cmd_shell_import(args.in_path, args.db)
+    if args.cmd == "tree":
+        if args.tree_cmd == "status":
+            return cmd_tree_status(args.package, args.db)
+        if args.tree_cmd == "export":
+            return cmd_tree_export(args.out, args.package, args.db)
+        if args.tree_cmd == "merge":
+            return cmd_tree_merge(args.in_path, args.db)
+        if args.tree_cmd == "summarize":
+            return cmd_tree_summarize(args.db, args.trace_dir, args.out_md, args.package)
+    if args.cmd == "explore":
+        return cmd_explore(
+            args.seeds,
+            args.goal,
+            args.rounds,
+            args.max_steps,
+            args.db,
+            args.trace_dir,
+            args.out_bundle,
+            args.out_md,
+            args.mock,
+            args.allow_mock_vlm,
+            args.serial,
+            args.transport,
+            args.no_shell,
+        )
     return 1
 
 

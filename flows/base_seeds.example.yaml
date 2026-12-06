@@ -1,0 +1,8 @@
+# Example seed manifest for building a Base UTG + Shell bundle via `dt4v explore`
+seeds:
+  - "Open Wi-Fi settings and inspect available networks"
+  - "Open Display settings and check brightness level"
+  - "Open Battery settings and inspect usage summary"
+
+flows:
+  - "flows/demo_settings.yaml"

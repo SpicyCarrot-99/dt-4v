@@ -36,6 +36,10 @@ description: 通过 DT-4V（双轨四层超低延迟 Android 视觉操控引擎�
   python3 -m src.cli shell reset --all
   python3 -m src.cli shell export --out shell_memory.json
   python3 -m src.cli shell import --in shell_memory.json
+  python3 -m src.cli explore --seeds flows/base_seeds.example.yaml --rounds 3 --out-bundle base_snapshot.json --out-md base_summary.md
+  python3 -m src.cli tree status
+  python3 -m src.cli tree merge --in base_snapshot.json
+  python3 -m src.cli tree summarize --out-md main_summary.md
   python3 tools/crop_roi.py --live --detect-hsv --export-policy flows/my_policy.yaml
   python3 bench/bench_latency.py
   pytest tests/ -v

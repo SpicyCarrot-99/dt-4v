@@ -36,5 +36,9 @@ jobs:
           python -m src.cli auto --goal "打开设置" --max-steps 2 --allow-mock-vlm --mock --trace-dir dt4v_ci_trace --db dt4v_ci_smoke.db
           python -c "from pathlib import Path; p = Path('dt4v_ci_trace/trace.jsonl'); assert p.is_file() and p.stat().st_size > 0"
           python -m src.cli track-a --policy flows/track_a_policy.example.yaml --cycles 3 --mock
+          python -m src.cli explore --seeds flows/base_seeds.example.yaml --rounds 1 --mock --db dt4v_ci_base.db --out-bundle dt4v_ci_base.json --out-md dt4v_ci_base.md
+          python -m src.cli tree status --db dt4v_ci_base.db
+          python -m src.cli tree merge --in dt4v_ci_base.json --db dt4v_ci_smoke.db
+          python -m src.cli tree summarize --db dt4v_ci_smoke.db --out-md dt4v_ci_main.md
           python bench/bench_latency.py
-          python -c "import shutil, pathlib; pathlib.Path('dt4v_ci_smoke.db').unlink(missing_ok=True); shutil.rmtree('dt4v_ci_trace', ignore_errors=True)"
+          python -c "import shutil, pathlib; [pathlib.Path(f).unlink(missing_ok=True) for f in ('dt4v_ci_smoke.db', 'dt4v_ci_base.db', 'dt4v_ci_base.json', 'dt4v_ci_base.md', 'dt4v_ci_main.md')]; shutil.rmtree('dt4v_ci_trace', ignore_errors=True)"
