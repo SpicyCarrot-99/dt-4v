@@ -58,6 +58,7 @@ DSH proot 容器内无法直接访问 `/system/bin/app_process`，请使用本�
 ## `dsh-go` 集成与常用命令
 - **DSH Skill**：`dsh-skill/dt4v/SKILL.md`
 - **`dsh-go` 原生插件**：`dsh-go-plugin/`（详见 `dsh-go-plugin/README.md`），支持预设流程与 Track A 策略分离选择、`运行 Track A 策略`、`Shell 状态` 查询及二次确认 `重置 Shell`。
+- **v2.2 手势扩展与留痕**：支持 `long_press` / `home` / `enter` / `keyevent` / `wait` 动作，修复 `ActionType.DONE` 提前结束与跨目标 UTG 隔离；`do` / `run-flow` / `auto --goal` 支持 `--trace-dir` 输出每步 JSONL 与标注缩略图。
 - **v2.1 在线路由与自愈**：Shell-Main 新增 `P_route` 分层在线路由（按 package/activity/tier 统计 Beta 成功率，14 天衰减、`app_version` 变更重置，L1.5 长期失败时直接跳过并每 8 次探测一次）；L1 UTG 边连续失败 3 次自动降级；记忆可通过 `shell export` / `shell import` 迁移；`tools/crop_roi.py --detect-hsv --export-policy` 可从截图 ROI 自动生成 Track A 策略 YAML。
 - **v2.0 Shell CLI 与常用工具**：
   ```powershell

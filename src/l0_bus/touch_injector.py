@@ -134,6 +134,22 @@ class ScrcpyTouchInjector(TouchBus):
             self._send(pack_touch_event(ACTION_MOVE, ix, iy, w, h, pressure=1.0, action_button=0, buttons=0))
         self._send(pack_touch_event(ACTION_UP, ex, ey, w, h, pressure=0.0, action_button=0, buttons=0))
 
+    def long_press(self, pt: NormPoint, duration_ms: int = 600, humanize: bool = False) -> None:
+        px, py, w, h = self._to_pixel(pt, humanize=humanize)
+        dur = max(100, min(10000, int(duration_ms)))
+        if humanize:
+            dur = max(100, min(10000, dur + random.randint(-25, 25)))
+        self._send(pack_touch_event(ACTION_DOWN, px, py, w, h, pressure=1.0, action_button=0, buttons=0))
+        self._wait_fn(dur / 1000.0)
+        self._send(pack_touch_event(ACTION_UP, px, py, w, h, pressure=0.0, action_button=0, buttons=0))
+
+    def press_key(self, keycode: int) -> None:
+        code = int(keycode)
+        if code < 0:
+            raise ValueError(f"keycode must be >= 0, got {keycode}")
+        self._send(pack_keycode_event(ACTION_DOWN, code))
+        self._send(pack_keycode_event(ACTION_UP, code))
+
     def press_back(self) -> None:
         self._send(pack_back_or_screen_on(ACTION_DOWN))
         self._send(pack_back_or_screen_on(ACTION_UP))

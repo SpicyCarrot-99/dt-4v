@@ -23,6 +23,11 @@ class ActionType(str, Enum):
     INPUT = "input"
     DONE = "done"
     INTENT = "intent"
+    LONG_PRESS = "long_press"
+    HOME = "home"
+    ENTER = "enter"
+    KEYEVENT = "keyevent"
+    WAIT = "wait"
 
 
 @dataclass
@@ -51,6 +56,8 @@ class ActionSpec:
     reason: str = ""
     roi: Optional[NormBox] = None
     meta: Dict[str, Any] = field(default_factory=dict)
+    duration_ms: int = 0
+    keycode: int = 0
 
 
 @dataclass

@@ -1,6 +1,7 @@
 """Track B Runner: Intent Shortcut -> L1 UTG/ROI Reflex -> L1.5 Local VLM -> L2 Cloud VLM."""
 from __future__ import annotations
 
+import hashlib
 import time
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
@@ -8,6 +9,7 @@ import numpy as np
 
 from src.common.coords import NormBox, NormPoint
 from src.common.imaging import compute_phash64, hamming_distance
+from src.common.tracer import SessionTracer
 from src.common.types import ActionSpec, ActionType, ExecutionStepResult, ForegroundApp
 from src.guardrails.anti_oscillation import AntiOscillationGuard
 from src.guardrails.safety import SafetyGuard
@@ -16,6 +18,9 @@ from src.shell.controller import ShellController
 from src.track_b.l1_utg import LocalROIAnchorMatcher, SQLiteUTG, load_flow_yaml
 from src.track_b.settle_detector import SettleDetector
 from src.track_b.vlm_escalator import VLMEscalator
+
+_COORD_ACTIONS = (ActionType.TAP, ActionType.LONG_PRESS)
+_UTG_WRITEBACK_ACTIONS = (ActionType.TAP, ActionType.LONG_PRESS, ActionType.SWIPE)
 
 
 class TrackBRunner:
@@ -40,6 +45,8 @@ class TrackBRunner:
         device_id: str = "default",
         enable_shell: bool = True,
         app_version_provider: Optional[Callable[[str], str]] = None,
+        tracer: Optional[SessionTracer] = None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
     ) -> None:
         self.video = video_source
         self.touch = touch_bus
@@ -56,9 +63,17 @@ class TrackBRunner:
         self.allow_mock_vlm = allow_mock_vlm
         self.device_id = device_id
         self.app_version_provider = app_version_provider
+        self.tracer = tracer
+        self._sleep_fn: Callable[[float], None] = sleep_fn if sleep_fn is not None else time.sleep
+        self._step_counter = 0
         self.shell: Optional[ShellController] = (
             shell if shell is not None else (ShellController(conn=self.utg.conn) if enable_shell else None)
         )
+
+    @staticmethod
+    def _goal_intent_key(goal: str, step_idx: int) -> str:
+        digest = hashlib.blake2b(goal.strip().lower().encode("utf-8"), digest_size=6).hexdigest()
+        return f"goal:{digest}:step_{step_idx}"
 
     def _wait_settled_frame(
         self,
@@ -87,14 +102,25 @@ class TrackBRunner:
         return pkt.frame, pkt.seq
 
     def _execute_action(self, spec: ActionSpec) -> None:
-        if spec.action == ActionType.TAP and spec.point is not None:
+        act = spec.action
+        if act == ActionType.TAP and spec.point is not None:
             self.touch.tap(spec.point, humanize=self.humanize)
-        elif spec.action == ActionType.SWIPE and spec.point is not None:
+        elif act == ActionType.LONG_PRESS and spec.point is not None:
+            self.touch.long_press(spec.point, duration_ms=int(spec.duration_ms or 600), humanize=self.humanize)
+        elif act == ActionType.SWIPE and spec.point is not None:
             end_pt = spec.end_point or NormPoint(spec.point.x, max(0.0, spec.point.y - 0.3))
-            self.touch.swipe(spec.point, end_pt, humanize=self.humanize)
-        elif spec.action == ActionType.BACK:
+            self.touch.swipe(
+                spec.point, end_pt, duration_ms=int(spec.duration_ms or 250), humanize=self.humanize
+            )
+        elif act == ActionType.BACK:
             self.touch.press_back()
-        elif spec.action == ActionType.INPUT:
+        elif act == ActionType.HOME:
+            self.touch.press_home()
+        elif act == ActionType.ENTER:
+            self.touch.press_enter()
+        elif act == ActionType.KEYEVENT:
+            self.touch.press_key(int(spec.keycode))
+        elif act == ActionType.INPUT:
             self.touch.inject_text(spec.text)
 
     def _l2_ready(self) -> bool:
@@ -117,34 +143,40 @@ class TrackBRunner:
         force_tier: Optional[str],
         extra_blacklisted: Optional[Sequence[NormPoint]] = None,
         shell_ctx: Optional[Any] = None,
+        explicit_end_point: Optional[NormPoint] = None,
+        explicit_duration_ms: int = 0,
+        explicit_keycode: int = 0,
     ) -> Tuple[ActionSpec, str]:
         self._last_skip_l15 = False
         blacklisted = self.anti_osc.get_blacklisted_norm_points(before_phash)
         if extra_blacklisted:
             blacklisted = list(blacklisted) + list(extra_blacklisted)
-        if explicit_action == "back" and force_tier is None:
-            return ActionSpec(action=ActionType.BACK, conf=1.0, source_layer="l1_rule", reason=prompt), "l1_rule"
 
-        if explicit_action == "input" and force_tier is None:
-            return (
-                ActionSpec(action=ActionType.INPUT, text=explicit_text, conf=1.0, source_layer="l1_rule", reason=prompt),
-                "l1_rule",
-            )
+        def _rule(action: ActionType, **kw: Any) -> Tuple[ActionSpec, str]:
+            return ActionSpec(action=action, conf=1.0, source_layer="l1_rule", reason=prompt, **kw), "l1_rule"
 
-        if explicit_action == "swipe" and force_tier is None:
-            start_pt = anchor_roi.center if anchor_roi else NormPoint(0.5, 0.72)
-            end_pt = NormPoint(start_pt.x, max(0.15, start_pt.y - 0.38))
-            return (
-                ActionSpec(
-                    action=ActionType.SWIPE,
+        if force_tier is None:
+            if explicit_action == "back":
+                return _rule(ActionType.BACK)
+            if explicit_action == "home":
+                return _rule(ActionType.HOME)
+            if explicit_action == "enter":
+                return _rule(ActionType.ENTER)
+            if explicit_action == "keyevent":
+                return _rule(ActionType.KEYEVENT, keycode=max(0, int(explicit_keycode)))
+            if explicit_action == "wait":
+                return _rule(ActionType.WAIT, duration_ms=int(explicit_duration_ms) or 1000)
+            if explicit_action == "input":
+                return _rule(ActionType.INPUT, text=explicit_text)
+            if explicit_action == "swipe":
+                start_pt = anchor_roi.center if anchor_roi else NormPoint(0.5, 0.72)
+                end_pt = explicit_end_point or NormPoint(start_pt.x, max(0.15, start_pt.y - 0.38))
+                return _rule(
+                    ActionType.SWIPE,
                     point=start_pt,
                     end_point=end_pt,
-                    conf=1.0,
-                    source_layer="l1_rule",
-                    reason=prompt,
-                ),
-                "l1_rule",
-            )
+                    duration_ms=int(explicit_duration_ms) or 250,
+                )
 
         # Layer 1a: UTG Reflex
         if force_tier is None:
@@ -223,6 +255,50 @@ class TrackBRunner:
         except Exception as exc:
             raise RuntimeError(f"L2 VLM error: {exc}") from exc
 
+    def _emit_trace(
+        self,
+        *,
+        intent_key: str,
+        prompt: str,
+        fg: Optional[ForegroundApp],
+        app_ver: str,
+        layer_used: str,
+        spec: Optional[ActionSpec],
+        raw_pt: Optional[NormPoint],
+        tap_tr: Any,
+        state_changed: bool,
+        result: ExecutionStepResult,
+        before_frame: Any,
+        after_frame: Any,
+    ) -> None:
+        if self.tracer is None:
+            return
+        try:
+            self.tracer.record_step(
+                intent_key=intent_key,
+                prompt=prompt,
+                package=fg.package if fg else "",
+                activity=fg.activity if fg else "",
+                app_version=app_ver,
+                layer_used=layer_used,
+                action=spec.action.value if spec is not None else "",
+                raw_xy=raw_pt,
+                calibrated_xy=tap_tr.calibrated_point if tap_tr is not None else None,
+                exec_xy=spec.point if spec is not None else None,
+                grid_adjusted=bool(tap_tr.grid_adjusted) if tap_tr is not None else False,
+                grid_weight=float(tap_tr.grid_weight) if tap_tr is not None else 1.0,
+                state_changed=state_changed,
+                success=result.success,
+                escalated=result.escalated,
+                blocked_reason=result.blocked_reason,
+                latency_ms=result.latency_ms,
+                shell_overhead_ms=result.shell_overhead_ms,
+                before_frame=before_frame,
+                after_frame=after_frame,
+            )
+        except Exception:
+            return
+
     def run_step(
         self,
         intent_key: str,
@@ -234,6 +310,9 @@ class TrackBRunner:
         explicit_text: str = "",
         force_tier: Optional[str] = None,
         max_recovery_attempts: int = 1,
+        explicit_end_point: Optional[NormPoint] = None,
+        explicit_duration_ms: int = 0,
+        explicit_keycode: int = 0,
     ) -> ExecutionStepResult:
         t0 = time.perf_counter()
         texts = [t for t in (anchor_texts or ([anchor_text] if anchor_text else [])) if str(t).strip()]
@@ -242,7 +321,12 @@ class TrackBRunner:
         frame, pre_seq = self._wait_settled_frame(min_seq=0, reset_detector=True)
         violation = self.safety.check_frame(frame)
         if violation is not None:
-            return ExecutionStepResult(success=False, blocked_reason=violation.reason)
+            res = ExecutionStepResult(success=False, blocked_reason=violation.reason)
+            self._emit_trace(
+                intent_key=intent_key, prompt=prompt, fg=None, app_ver="", layer_used="", spec=None,
+                raw_pt=None, tap_tr=None, state_changed=False, result=res, before_frame=frame, after_frame=None,
+            )
+            return res
 
         fg: ForegroundApp = self.proto.get_foreground_app()
         before_phash = compute_phash64(frame)
@@ -250,6 +334,9 @@ class TrackBRunner:
         escalated = False
         total_shell_ms = 0.0
         prev_failed_tap = None
+        first_frame = frame
+        app_ver = ""
+        skip_l15_used = False
 
         for attempt in range(max_recovery_attempts + 1):
             app_ver = self.app_version_provider(fg.package) if self.app_version_provider else ""
@@ -272,19 +359,95 @@ class TrackBRunner:
                     force_tier=tier_override,
                     extra_blacklisted=shell_ctx.avoid_points if shell_ctx is not None else None,
                     shell_ctx=shell_ctx,
+                    explicit_end_point=explicit_end_point,
+                    explicit_duration_ms=explicit_duration_ms,
+                    explicit_keycode=explicit_keycode,
                 )
                 skip_l15_used = bool(getattr(self, "_last_skip_l15", False))
             except Exception as exc:
-                return ExecutionStepResult(
+                res = ExecutionStepResult(
                     success=False,
                     before_phash=before_phash,
                     blocked_reason=str(exc),
                     shell_overhead_ms=total_shell_ms,
                 )
+                self._emit_trace(
+                    intent_key=intent_key, prompt=prompt, fg=fg, app_ver=app_ver, layer_used="", spec=None,
+                    raw_pt=None, tap_tr=None, state_changed=False, result=res,
+                    before_frame=first_frame, after_frame=None,
+                )
+                return res
+
+            # Flow YAML `long_press` over a grounded tap: promote the gesture
+            if (
+                explicit_action == "long_press"
+                and spec.action == ActionType.TAP
+                and spec.point is not None
+            ):
+                spec.action = ActionType.LONG_PRESS
+                spec.duration_ms = int(explicit_duration_ms) or 600
+
+            def _tier_rec(success: bool) -> float:
+                if layer_used in ("l15", "l2") and self.shell is not None and shell_ctx is not None:
+                    fn = getattr(self.shell, "record_tier_outcome", None)
+                    if callable(fn):
+                        return float(fn(layer_used, success, shell_ctx) or 0.0)
+                return 0.0
+
+            # P0 fix: DONE is terminal success, never an unchanged-screen failure
+            if spec.action == ActionType.DONE:
+                total_shell_ms += _tier_rec(True)
+                res = ExecutionStepResult(
+                    success=True,
+                    action_spec=spec,
+                    before_phash=before_phash,
+                    after_phash=before_phash,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    layer_used=layer_used,
+                    escalated=escalated,
+                    shell_overhead_ms=total_shell_ms,
+                )
+                self._emit_trace(
+                    intent_key=intent_key, prompt=prompt, fg=fg, app_ver=app_ver, layer_used=layer_used,
+                    spec=spec, raw_pt=spec.point, tap_tr=None, state_changed=False, result=res,
+                    before_frame=first_frame, after_frame=None,
+                )
+                return res
+
+            if spec.action == ActionType.WAIT:
+                wait_s = min(10.0, max(0.05, (spec.duration_ms or 1000) / 1000.0))
+                self._sleep_fn(wait_s)
+                after_frame, pre_seq = self._wait_settled_frame(
+                    min_seq=pre_seq, reset_detector=True, timeout_s=self.post_verify_timeout_s
+                )
+                after_phash = compute_phash64(after_frame)
+                self.vlm.record_outcome("waited")
+                total_shell_ms += _tier_rec(True)
+                res = ExecutionStepResult(
+                    success=True,
+                    action_spec=spec,
+                    before_phash=before_phash,
+                    after_phash=after_phash,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    layer_used=layer_used,
+                    escalated=escalated,
+                    shell_overhead_ms=total_shell_ms,
+                )
+                self._emit_trace(
+                    intent_key=intent_key, prompt=prompt, fg=fg, app_ver=app_ver, layer_used=layer_used,
+                    spec=spec, raw_pt=None, tap_tr=None, state_changed=False, result=res,
+                    before_frame=first_frame, after_frame=after_frame,
+                )
+                return res
 
             raw_pt = spec.point
             tap_tr = None
-            if self.shell is not None and shell_ctx is not None and spec.action == ActionType.TAP and spec.point is not None:
+            if (
+                self.shell is not None
+                and shell_ctx is not None
+                and spec.action in _COORD_ACTIONS
+                and spec.point is not None
+            ):
                 tap_tr = self.shell.transform_tap(spec.point, layer_used, shell_ctx)
                 spec.point = tap_tr.exec_point
                 total_shell_ms += tap_tr.overhead_ms
@@ -296,13 +459,19 @@ class TrackBRunner:
                 confirm_callback=self.confirm_callback,
             )
             if not allowed and act_violation is not None:
-                return ExecutionStepResult(
+                res = ExecutionStepResult(
                     success=False,
                     action_spec=spec,
                     before_phash=before_phash,
                     layer_used=layer_used,
                     blocked_reason=act_violation.reason,
                 )
+                self._emit_trace(
+                    intent_key=intent_key, prompt=prompt, fg=fg, app_ver=app_ver, layer_used=layer_used,
+                    spec=spec, raw_pt=raw_pt, tap_tr=tap_tr, state_changed=False, result=res,
+                    before_frame=first_frame, after_frame=None,
+                )
+                return res
 
             self._execute_action(spec)
 
@@ -328,7 +497,12 @@ class TrackBRunner:
                 f"changed={state_changed},pkg={after_fg.package}" + (f",alert={alert.code}" if alert else "")
             )
 
-            if self.shell is not None and shell_ctx is not None and spec.action == ActionType.TAP and spec.point is not None:
+            if (
+                self.shell is not None
+                and shell_ctx is not None
+                and spec.action in _COORD_ACTIONS
+                and spec.point is not None
+            ):
                 _, post_ms = self.shell.record_step_outcome(
                     spec.point,
                     success=state_changed,
@@ -355,13 +529,15 @@ class TrackBRunner:
                     self.utg.record_edge_failure(int(utg_sid), intent_key)
 
             # P_route online tier outcome learning
-            if layer_used in ("l15", "l2") and self.shell is not None and shell_ctx is not None:
-                tier_rec = getattr(self.shell, "record_tier_outcome", None)
-                if callable(tier_rec):
-                    total_shell_ms += float(tier_rec(layer_used, state_changed, shell_ctx) or 0.0)
+            total_shell_ms += _tier_rec(state_changed)
 
-            # Write back new UTG state & edge on verified success
-            if state_changed and layer_used in ("l1_roi_anchor", "l15", "l2") and spec.point is not None:
+            # Write back new UTG state & edge on verified success (only meaningful coordinate actions)
+            if (
+                state_changed
+                and layer_used in ("l1_roi_anchor", "l15", "l2")
+                and spec.action in _UTG_WRITEBACK_ACTIONS
+                and spec.point is not None
+            ):
                 src_id = self.utg.upsert_state(fg.package, fg.activity, before_phash)
                 dst_id = self.utg.upsert_state(after_fg.package, after_fg.activity, after_phash)
                 self.utg.upsert_edge(
@@ -376,7 +552,7 @@ class TrackBRunner:
                 )
 
             if state_changed or attempt >= max_recovery_attempts:
-                return ExecutionStepResult(
+                res = ExecutionStepResult(
                     success=state_changed,
                     action_spec=spec,
                     before_phash=before_phash,
@@ -386,6 +562,12 @@ class TrackBRunner:
                     escalated=escalated or (alert is not None),
                     shell_overhead_ms=total_shell_ms,
                 )
+                self._emit_trace(
+                    intent_key=intent_key, prompt=prompt, fg=fg, app_ver=app_ver, layer_used=layer_used,
+                    spec=spec, raw_pt=raw_pt, tap_tr=tap_tr, state_changed=state_changed, result=res,
+                    before_frame=first_frame, after_frame=after_frame,
+                )
+                return res
 
             # Auto-escalate on no-change / oscillation
             escalated = True
@@ -399,7 +581,24 @@ class TrackBRunner:
             else:
                 tier_override = "l15"
 
-        return ExecutionStepResult(success=False, latency_ms=(time.perf_counter() - t0) * 1000.0)
+        res = ExecutionStepResult(success=False, latency_ms=(time.perf_counter() - t0) * 1000.0)
+        self._emit_trace(
+            intent_key=intent_key, prompt=prompt, fg=fg, app_ver=app_ver, layer_used="", spec=None,
+            raw_pt=None, tap_tr=None, state_changed=False, result=res, before_frame=first_frame, after_frame=None,
+        )
+        return res
+
+    @staticmethod
+    def _parse_end_point(raw: Any) -> Optional[NormPoint]:
+        if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+            return None
+        try:
+            x, y = float(raw[0]), float(raw[1])
+        except (TypeError, ValueError):
+            return None
+        if max(x, y) > 1.0:  # grid1000 coordinates
+            x, y = x / 1000.0, y / 1000.0
+        return NormPoint(min(1.0, max(0.0, x)), min(1.0, max(0.0, y)))
 
     def run_flow(self, yaml_path: str) -> List[ExecutionStepResult]:
         flow = load_flow_yaml(yaml_path)
@@ -411,6 +610,11 @@ class TrackBRunner:
         for step in flow.get("steps", []):
             roi_raw = step.get("roi")
             roi = NormBox(*roi_raw) if roi_raw else None
+            try:
+                duration_ms = max(0, int(step.get("duration_ms", 0) or 0))
+                keycode = max(0, int(step.get("keycode", 0) or 0))
+            except (TypeError, ValueError):
+                duration_ms, keycode = 0, 0
             res = self.run_step(
                 intent_key=str(step.get("id", step.get("prompt", "step"))),
                 prompt=str(step.get("prompt", "")),
@@ -419,6 +623,9 @@ class TrackBRunner:
                 anchor_texts=step.get("anchor_texts"),
                 explicit_action=step.get("action"),
                 explicit_text=str(step.get("text", "")),
+                explicit_end_point=self._parse_end_point(step.get("end_point")),
+                explicit_duration_ms=duration_ms,
+                explicit_keycode=keycode,
             )
             results.append(res)
             if res.blocked_reason:
@@ -431,7 +638,7 @@ class TrackBRunner:
         total = max(1, max_steps)
         for idx in range(total):
             step_prompt = f"[Step {idx + 1}/{total}] {goal}"
-            res = self.run_step(intent_key=f"goal_{idx + 1}", prompt=step_prompt)
+            res = self.run_step(intent_key=self._goal_intent_key(goal, idx + 1), prompt=step_prompt)
             results.append(res)
             if res.blocked_reason:
                 break

@@ -78,6 +78,26 @@ def _make_mock_bus():
             self.video._step += 1
             self.video._push_synthetic(self.video._step)
 
+        def long_press(self, pt: NormPoint, duration_ms: int = 600, humanize: bool = False) -> None:
+            self.actions.append(f"long_press@{pt.to_grid1000()}:{duration_ms}ms")
+            self.video._step += 1
+            self.video._push_synthetic(self.video._step)
+
+        def press_key(self, keycode: int) -> None:
+            self.actions.append(f"key:{keycode}")
+            self.video._step += 1
+            self.video._push_synthetic(self.video._step)
+
+        def press_home(self) -> None:
+            self.actions.append("home")
+            self.video._step += 1
+            self.video._push_synthetic(self.video._step)
+
+        def press_enter(self) -> None:
+            self.actions.append("enter")
+            self.video._step += 1
+            self.video._push_synthetic(self.video._step)
+
         def inject_text(self, text: str) -> None:
             self.actions.append(f"input:{text}")
             self.video._step += 1
@@ -152,6 +172,14 @@ def _make_confirm_cb(confirm_sensitive: bool):
     return cli_confirm_callback
 
 
+def _make_tracer(trace_dir: Optional[str]):
+    if not trace_dir:
+        return None
+    from src.common.tracer import SessionTracer
+
+    return SessionTracer(trace_dir)
+
+
 def _resolve_stable_device_id(
     proto: Any,
     video: Any,
@@ -186,6 +214,7 @@ def cmd_run_flow(
     allow_mock_vlm: bool = False,
     confirm_sensitive: bool = False,
     no_shell: bool = False,
+    trace_dir: Optional[str] = None,
 ) -> int:
     from src.l0_bus.factory import create_l0_bus
     from src.track_b.l1_utg import SQLiteUTG
@@ -193,6 +222,7 @@ def cmd_run_flow(
 
     utg = SQLiteUTG(db_path)
     cb = _make_confirm_cb(confirm_sensitive)
+    tracer = _make_tracer(trace_dir)
     try:
         if mock:
             video, touch, proto = _make_mock_bus()
@@ -205,6 +235,7 @@ def cmd_run_flow(
                 humanize=False,
                 allow_mock_vlm=True,
                 enable_shell=not no_shell,
+                tracer=tracer,
             )
             runner.settle.settle_s = 0.0
             results = runner.run_flow(flow_path)
@@ -224,6 +255,7 @@ def cmd_run_flow(
                     device_id=device_id,
                     enable_shell=not no_shell,
                     app_version_provider=getattr(proto, "get_app_version", None),
+                    tracer=tracer,
                 )
                 results = runner.run_flow(flow_path)
             finally:
@@ -252,6 +284,7 @@ def cmd_do(
     allow_mock_vlm: bool = False,
     confirm_sensitive: bool = False,
     no_shell: bool = False,
+    trace_dir: Optional[str] = None,
 ) -> int:
     from src.l0_bus.factory import create_l0_bus
     from src.track_b.l1_utg import SQLiteUTG
@@ -259,6 +292,7 @@ def cmd_do(
 
     utg = SQLiteUTG(db_path)
     cb = _make_confirm_cb(confirm_sensitive)
+    tracer = _make_tracer(trace_dir)
     try:
         if mock:
             video, touch, proto = _make_mock_bus()
@@ -271,6 +305,7 @@ def cmd_do(
                 humanize=False,
                 allow_mock_vlm=True,
                 enable_shell=not no_shell,
+                tracer=tracer,
             )
             runner.settle.settle_s = 0.0
             results = runner.run_goal(goal, max_steps=max_steps)
@@ -290,6 +325,7 @@ def cmd_do(
                     device_id=device_id,
                     enable_shell=not no_shell,
                     app_version_provider=getattr(proto, "get_app_version", None),
+                    tracer=tracer,
                 )
                 results = runner.run_goal(goal, max_steps=max_steps)
             finally:
@@ -378,6 +414,11 @@ def cmd_auto(
     transport: str,
     policy_path: Optional[str] = None,
     no_shell: bool = False,
+    goal: Optional[str] = None,
+    max_steps: int = 5,
+    allow_mock_vlm: bool = False,
+    confirm_sensitive: bool = False,
+    trace_dir: Optional[str] = None,
 ) -> int:
     from src.common.coords import NormBox
     from src.common.types import TrackMode
@@ -390,15 +431,27 @@ def cmd_auto(
     policy = load_track_a_policy(policy_path) if policy_path else None
     detector = _build_track_a_detector(template, onnx_model) if (not policy and (template or onnx_model)) else None
     roi = NormBox(*roi_vals)
+    cb = _make_confirm_cb(confirm_sensitive)
+    tracer = _make_tracer(trace_dir)
     try:
         if mock:
             video, touch, proto = _make_mock_bus()
-            eng = DT4VEngine(video, touch, proto, utg=utg, humanize=False, enable_shell=not no_shell)
+            eng = DT4VEngine(
+                video,
+                touch,
+                proto,
+                utg=utg,
+                confirm_callback=cb,
+                humanize=False,
+                enable_shell=not no_shell,
+                allow_mock_vlm=True,
+                tracer=tracer,
+            )
             eng.track_b.settle.settle_s = 0.0
             mock_force = None
-            if (policy is not None or detector is not None) and not flow_path:
+            if (policy is not None or detector is not None) and not (flow_path or goal):
                 mock_force = TrackMode.TRACK_A
-            elif flow_path and policy is None and detector is None:
+            elif (flow_path or goal) and policy is None and detector is None:
                 mock_force = TrackMode.TRACK_B
             res = eng.run_auto(
                 max_cycles=cycles,
@@ -407,6 +460,8 @@ def cmd_auto(
                 flow_path=flow_path,
                 force_track=mock_force,
                 track_a_policy=policy,
+                goal=goal,
+                max_goal_steps=max_steps,
             )
         else:
             video, touch, proto, resolved = create_l0_bus(transport=transport, serial=serial)
@@ -418,9 +473,12 @@ def cmd_auto(
                     touch,
                     proto,
                     utg=utg,
+                    confirm_callback=cb,
                     device_id=device_id,
                     enable_shell=not no_shell,
                     app_version_provider=getattr(proto, "get_app_version", None),
+                    allow_mock_vlm=allow_mock_vlm,
+                    tracer=tracer,
                 )
                 res = eng.run_auto(
                     max_cycles=cycles,
@@ -428,6 +486,8 @@ def cmd_auto(
                     track_a_roi=roi,
                     flow_path=flow_path,
                     track_a_policy=policy,
+                    goal=goal,
+                    max_goal_steps=max_steps,
                 )
             finally:
                 video.stop()
@@ -643,6 +703,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_flow.add_argument("--confirm-sensitive", action="store_true", help="Pre-confirm sensitive/red-zone actions")
     p_flow.add_argument("--no-humanize", action="store_true", help="Disable humanize jitter")
     p_flow.add_argument("--no-shell", action="store_true", help="Disable Shell-Main adaptive calibration")
+    p_flow.add_argument("--trace-dir", default=None, help="Write step trace (trace.jsonl + thumbnails) to this dir")
 
     p_do = sub.add_parser("do", help="Execute a natural language goal on the device")
     p_do.add_argument("goal", help="Natural language instruction")
@@ -655,6 +716,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_do.add_argument("--confirm-sensitive", action="store_true", help="Pre-confirm sensitive/red-zone actions")
     p_do.add_argument("--no-humanize", action="store_true", help="Disable humanize jitter")
     p_do.add_argument("--no-shell", action="store_true", help="Disable Shell-Main adaptive calibration")
+    p_do.add_argument("--trace-dir", default=None, help="Write step trace (trace.jsonl + thumbnails) to this dir")
 
     p_ta = sub.add_parser("track-a", help="Run Track A 20-30Hz real-time pixel loop")
     p_ta.add_argument("--policy", default=None, help="Track A declarative YAML policy path")
@@ -680,6 +742,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_auto.add_argument("--transport", choices=["auto", "adb", "shizuku"], default="auto", help="L0 transport")
     p_auto.add_argument("--mock", action="store_true", help="Run offline with synthetic mock L0 bus")
     p_auto.add_argument("--no-shell", action="store_true", help="Disable Shell-Main adaptive calibration")
+    p_auto.add_argument("--goal", default=None, help="Natural-language goal to run when Track B is selected")
+    p_auto.add_argument("--max-steps", type=int, default=5, help="Max goal steps for --goal")
+    p_auto.add_argument("--allow-mock-vlm", action="store_true", help="Allow mock VLM fallback on live device")
+    p_auto.add_argument("--confirm-sensitive", action="store_true", help="Pre-confirm sensitive/red-zone actions")
+    p_auto.add_argument("--trace-dir", default=None, help="Write step trace (trace.jsonl + thumbnails) to this dir")
 
     p_snap = sub.add_parser("snapshot", help="Capture one live frame via scrcpy (zero screencap)")
     p_snap.add_argument("--out", default="snapshot.png", help="Output PNG path")
@@ -733,6 +800,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.allow_mock_vlm,
             args.confirm_sensitive,
             args.no_shell,
+            args.trace_dir,
         )
     if args.cmd == "do":
         return cmd_do(
@@ -746,6 +814,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.allow_mock_vlm,
             args.confirm_sensitive,
             args.no_shell,
+            args.trace_dir,
         )
     if args.cmd == "track-a":
         return cmd_track_a(
@@ -773,6 +842,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             args.transport,
             args.policy,
             args.no_shell,
+            args.goal,
+            args.max_steps,
+            args.allow_mock_vlm,
+            args.confirm_sensitive,
+            args.trace_dir,
         )
     if args.cmd == "snapshot":
         return cmd_snapshot(args.out, args.serial, args.transport, args.preview_b64)

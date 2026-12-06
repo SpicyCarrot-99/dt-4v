@@ -190,6 +190,9 @@ class RealtimePixelLoop:
                         pt, decision.end_point, duration_ms=decision.duration_ms, humanize=self.humanize
                     )
                     self.hit_count += 1
+                elif decision.action == "long_press":
+                    self.touch_bus.long_press(pt, duration_ms=decision.duration_ms, humanize=self.humanize)
+                    self.hit_count += 1
                 elif decision.action == "back":
                     self.touch_bus.press_back()
                     self.hit_count += 1

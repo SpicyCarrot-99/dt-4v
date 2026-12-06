@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from src.arbitrator import TrackArbitrator
 from src.common.coords import NormBox
+from src.common.tracer import SessionTracer
 from src.common.types import TrackMode
 from src.guardrails.safety import SafetyGuard
 from src.l0_bus.interfaces import ProtocolBus, TouchBus, VideoSource
@@ -44,6 +45,8 @@ class DT4VEngine:
         device_id: str = "default",
         enable_shell: bool = True,
         app_version_provider: Optional[Any] = None,
+        allow_mock_vlm: bool = False,
+        tracer: Optional[SessionTracer] = None,
     ) -> None:
         self.video = video_source
         self.touch = touch_bus
@@ -64,6 +67,8 @@ class DT4VEngine:
             device_id=device_id,
             enable_shell=enable_shell,
             app_version_provider=app_version_provider,
+            allow_mock_vlm=allow_mock_vlm,
+            tracer=tracer,
         )
 
     def run_auto(
@@ -74,6 +79,8 @@ class DT4VEngine:
         flow_path: Optional[str] = None,
         force_track: Optional[TrackMode] = None,
         track_a_policy: Optional["TrackAPolicy"] = None,
+        goal: Optional[str] = None,
+        max_goal_steps: int = 5,
     ) -> Dict[str, Any]:
         track_a_loop = (
             RealtimePixelLoop(
@@ -89,6 +96,7 @@ class DT4VEngine:
         )
         modes_seen = []
         flow_ran = False
+        goal_ran = False
         prev_mode: Optional[TrackMode] = None
         for _ in range(max_cycles):
             pkt = self.video.wait_for_frame(after_seq=0, timeout=0.5)
@@ -109,6 +117,11 @@ class DT4VEngine:
                 flow_ran = True
                 prev_mode = mode
                 break
+            elif mode == TrackMode.TRACK_B and goal and not goal_ran and not flow_path:
+                self.track_b.run_goal(goal, max_steps=max_goal_steps)
+                goal_ran = True
+                prev_mode = mode
+                break
             prev_mode = mode
 
         return {
@@ -116,5 +129,6 @@ class DT4VEngine:
             "modes": modes_seen,
             "track_a_stats": track_a_loop.stats() if track_a_loop is not None else None,
             "flow_ran": flow_ran,
+            "goal_ran": goal_ran,
             "stop_reason": track_a_loop.stop_reason if track_a_loop is not None else "",
         }

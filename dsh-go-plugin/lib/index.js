@@ -117,6 +117,7 @@ const shared = (() => {
     dt4vHome: saved.dt4vHome || '',
     mock: Boolean(saved.mock ?? false),
     humanize: Boolean(saved.humanize ?? true),
+    saveTrace: Boolean(saved.saveTrace ?? false),
     deviceSummary: '未探测（点「探测设备」刷新）',
     fgSummary: '—',
     previewImage: '',
@@ -213,8 +214,12 @@ function shellStatusAsync(signal) {
         let summary = out
         try {
           const info = JSON.parse(out)
-          const entries = Array.isArray(info.entries) ? info.entries.length : (info.count ?? info.total ?? '')
-          summary = entries !== '' ? `Shell 记忆条目: ${entries}` : out.slice(0, 160)
+          if (info && (info.geo_count !== undefined || info.grid_count !== undefined || info.route_count !== undefined)) {
+            summary = `M_geo: ${info.geo_count ?? 0} · W_grid: ${info.grid_count ?? 0} · P_route: ${info.route_count ?? 0}`
+          } else {
+            const entries = Array.isArray(info.entries) ? info.entries.length : (info.count ?? info.total ?? '')
+            summary = entries !== '' ? `Shell 记忆条目: ${entries}` : out.slice(0, 160)
+          }
         } catch {
           summary = out.split(/\r?\n/)[0]?.slice(0, 160) || 'Shell 状态已获取'
         }
@@ -430,6 +435,12 @@ function buildView(caps) {
         onChange: 'toggleHumanize',
       },
       {
+        type: 'toggle',
+        label: zh ? '步骤留痕（输出到 traces/latest）' : 'Save Step Trace (traces/latest)',
+        value: { $: 'data.saveTrace' },
+        onChange: 'toggleSaveTrace',
+      },
+      {
         type: 'select',
         label: zh ? 'Track A 策略 (YAML)' : 'Track A Policy (YAML)',
         value: { $: 'data.policy' },
@@ -504,6 +515,7 @@ export function apply(ctx) {
             dt4vHome: shared.dt4vHome,
             mock: shared.mock,
             humanize: shared.humanize,
+            saveTrace: shared.saveTrace,
             previewImage: shared.previewImage,
             pct,
             statusLabel,
@@ -584,6 +596,12 @@ export function apply(ctx) {
           saveSettings({ humanize: shared.humanize })
           return { toast: shared.humanize ? '已开启拟人偏移' : '已关闭拟人偏移' }
         },
+        toggleSaveTrace: (scope, event) => {
+          const raw = readEventValue(event)
+          shared.saveTrace = typeof raw === 'boolean' ? raw : !shared.saveTrace
+          saveSettings({ saveTrace: shared.saveTrace })
+          return { toast: shared.saveTrace ? '已开启步骤留痕 (traces/latest)' : '已关闭步骤留痕' }
+        },
         probe: () => ({
           pending: { label: '正在探测设备…', timeoutMs: 20_000 },
           result: async (signal) => {
@@ -599,6 +617,7 @@ export function apply(ctx) {
           if (shared.mock) args.push('--mock')
           if (shared.serial) args.push('--serial', shared.serial)
           if (!shared.humanize) args.push('--no-humanize')
+          if (shared.saveTrace) args.push('--trace-dir', 'traces/latest')
           startCliTask(args, `执行指令：${goal.slice(0, 24)}`)
           return { toast: '已启动指令执行', refresh: true }
         },
@@ -607,6 +626,7 @@ export function apply(ctx) {
           if (shared.mock) args.push('--mock')
           if (shared.serial) args.push('--serial', shared.serial)
           if (!shared.humanize) args.push('--no-humanize')
+          if (shared.saveTrace) args.push('--trace-dir', 'traces/latest')
           startCliTask(args, `运行流程 ${shared.flow}`)
           return { toast: '已启动 DT-4V 流程', refresh: true }
         },

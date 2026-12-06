@@ -13,7 +13,7 @@ from src.common.coords import NormBox, NormPoint, backproject_local_to_global, c
 from src.track_a.realtime_loop import OpenCVTemplateDetector, YoloV11OnnxDetector
 
 
-_VALID_ACTIONS = ("tap", "swipe", "back", "stop")
+_VALID_ACTIONS = ("tap", "swipe", "long_press", "back", "stop")
 
 
 def _validate_norm_box(vals: Any, field_name: str) -> NormBox:
@@ -70,7 +70,7 @@ class TrackARule:
     priority: int
     roi: NormBox
     match: PixelCondition
-    action: str = "tap"  # tap | swipe | back | stop
+    action: str = "tap"  # tap | swipe | long_press | back | stop
     end_point: Optional[NormPoint] = None
     duration_ms: int = 250
     require_present: Optional[SubCondition] = None
@@ -350,9 +350,11 @@ def load_track_a_policy(yaml_path: str) -> TrackAPolicy:
                 raise ValueError(f"rules[{rid}] with action='swipe' requires 'end_point'")
             end_pt = _validate_norm_point(item["end_point"], f"rules[{rid}].end_point")
 
-        duration_ms = int(item.get("duration_ms", 250))
+        default_dur = 600 if action == "long_press" else 250
+        duration_ms = int(item.get("duration_ms", default_dur))
         if duration_ms <= 0:
             raise ValueError(f"rules[{rid}].duration_ms must be > 0, got {duration_ms}")
+        duration_ms = max(50, duration_ms)
 
         req_present: Optional[SubCondition] = None
         if isinstance(item.get("require_present"), dict):

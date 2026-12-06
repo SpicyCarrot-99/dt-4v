@@ -31,6 +31,7 @@ description: 通过 DT-4V（双轨四层超低延迟 Android 视觉操控引擎�
   python3 -m src.cli track-a --policy flows/track_a_policy.example.yaml --hz 25
   python3 -m src.cli track-a --template roi_template.png --hz 25
   python3 -m src.cli auto --flow flows/demo_settings.yaml
+  python3 -m src.cli auto --goal "打开显示与亮度" --trace-dir traces/latest
   python3 -m src.cli shell status
   python3 -m src.cli shell reset --all
   python3 -m src.cli shell export --out shell_memory.json

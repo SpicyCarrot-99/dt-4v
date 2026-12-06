@@ -8,6 +8,12 @@ from src.common.coords import NormPoint
 from src.common.types import ForegroundApp, FramePacket
 
 
+KEYCODE_HOME = 3
+KEYCODE_ENTER = 66
+KEYCODE_DEL = 67
+KEYCODE_APP_SWITCH = 187
+
+
 class VideoSource(ABC):
     @abstractmethod
     def start(self) -> None:
@@ -54,6 +60,18 @@ class TouchBus(ABC):
     @abstractmethod
     def inject_text(self, text: str) -> None:
         ...
+
+    def long_press(self, pt: NormPoint, duration_ms: int = 600, humanize: bool = False) -> None:
+        self.tap(pt, humanize=humanize)
+
+    def press_key(self, keycode: int) -> None:
+        pass
+
+    def press_home(self) -> None:
+        self.press_key(KEYCODE_HOME)
+
+    def press_enter(self) -> None:
+        self.press_key(KEYCODE_ENTER)
 
 
 class ProtocolBus(ABC):

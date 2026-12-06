@@ -32,5 +32,9 @@ jobs:
           python -m src.cli probe
           python -m src.cli run-flow flows/demo_settings.yaml --mock --db dt4v_ci_smoke.db
           python -m src.cli shell status --db dt4v_ci_smoke.db
+          python -m src.cli do "打开设置" --mock --trace-dir dt4v_ci_trace --db dt4v_ci_smoke.db
+          python -m src.cli auto --goal "打开设置" --max-steps 2 --allow-mock-vlm --mock --trace-dir dt4v_ci_trace --db dt4v_ci_smoke.db
+          python -c "from pathlib import Path; p = Path('dt4v_ci_trace/trace.jsonl'); assert p.is_file() and p.stat().st_size > 0"
           python -m src.cli track-a --policy flows/track_a_policy.example.yaml --cycles 3 --mock
           python bench/bench_latency.py
+          python -c "import shutil, pathlib; pathlib.Path('dt4v_ci_smoke.db').unlink(missing_ok=True); shutil.rmtree('dt4v_ci_trace', ignore_errors=True)"

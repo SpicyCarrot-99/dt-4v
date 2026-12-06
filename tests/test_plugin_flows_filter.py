@@ -72,3 +72,16 @@ console.log(JSON.stringify({{ flows: listFlows(home), policies: listPolicies(hom
     data = json.loads(proc.stdout.strip())
     assert [f["value"] for f in data["flows"]] == ["flows/demo_flow.yaml"]
     assert [p["value"] for p in data["policies"]] == ["flows/my_track_a.yaml"]
+
+
+def test_shell_status_parses_three_pillars_and_save_trace_flag() -> None:
+    text = PLUGIN_JS.read_text(encoding="utf-8")
+    assert "info.geo_count" in text
+    assert "info.grid_count" in text
+    assert "info.route_count" in text
+    assert "M_geo: ${info.geo_count" in text
+    assert "W_grid: ${info.grid_count" in text
+    assert "P_route: ${info.route_count" in text
+    assert "saveTrace" in text
+    assert "if (shared.saveTrace) args.push('--trace-dir', 'traces/latest')" in text
+

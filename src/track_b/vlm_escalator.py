@@ -26,8 +26,9 @@ SYSTEM_PROMPT_NO_COT = (
     "You are a precise Android GUI grounding engine. "
     "DO NOT output chain-of-thought, reasoning, or markdown. "
     "Output ONLY one compact JSON object matching: "
-    '{"action":"tap|swipe|back|input|done","xy":[0..1000,0..1000],"conf":0.0..1.0} '
-    '(optional "xy2":[0..1000,0..1000] for swipe, optional "text":"..." for input)'
+    '{"action":"tap|long_press|swipe|back|home|enter|input|wait|done","xy":[0..1000,0..1000],"conf":0.0..1.0} '
+    '(optional "xy2":[0..1000,0..1000] for swipe, optional "text":"..." for input, '
+    'optional "duration_ms":600 for long_press/wait/swipe)'
 )
 
 
@@ -62,6 +63,11 @@ def parse_vlm_action_details(text: str) -> Dict[str, Any]:
         "back": ActionType.BACK,
         "input": ActionType.INPUT,
         "done": ActionType.DONE,
+        "long_press": ActionType.LONG_PRESS,
+        "home": ActionType.HOME,
+        "enter": ActionType.ENTER,
+        "keyevent": ActionType.KEYEVENT,
+        "wait": ActionType.WAIT,
     }
     if act_str not in act_map:
         raise ValueError(f"Unsupported action: {act_str}")
@@ -73,12 +79,25 @@ def parse_vlm_action_details(text: str) -> Dict[str, Any]:
     xy2 = data.get("xy2")
     end_pt = grid1000_to_norm((float(xy2[0]), float(xy2[1]))) if isinstance(xy2, (list, tuple)) and len(xy2) >= 2 else None
     input_text = str(data.get("text", ""))
+    action = act_map[act_str]
+    default_dur = {ActionType.LONG_PRESS: 600, ActionType.WAIT: 1000, ActionType.SWIPE: 250}.get(action, 0)
+    try:
+        duration_ms = int(float(data.get("duration_ms", default_dur)))
+    except (TypeError, ValueError):
+        duration_ms = default_dur
+    duration_ms = max(0, min(10000, duration_ms))
+    try:
+        keycode = max(0, int(data.get("keycode", 0)))
+    except (TypeError, ValueError):
+        keycode = 0
     return {
-        "action": act_map[act_str],
+        "action": action,
         "point": pt,
         "end_point": end_pt,
         "text": input_text,
         "conf": conf,
+        "duration_ms": duration_ms,
+        "keycode": keycode,
     }
 
 
@@ -198,19 +217,30 @@ class VLMEscalator:
         details = parse_vlm_action_details(raw)
         action, pt, conf = details["action"], details["point"], details["conf"]
         end_pt, input_text = details["end_point"], details["text"]
+        duration_ms, keycode = details["duration_ms"], details["keycode"]
         zoom_refined = False
 
         # Secondary 1/2 zoom-in refinement when confidence < 0.75
-        if conf < self.zoom_conf_threshold and action in (ActionType.TAP, ActionType.SWIPE):
+        if conf < self.zoom_conf_threshold and action in (ActionType.TAP, ActionType.LONG_PRESS, ActionType.SWIPE):
             zoom_box = compute_half_zoom_box(pt)
             crop_bgr, actual_box = crop_image_by_norm_box(frame_bgr, zoom_box)
             zoom_msgs = self.build_messages(task_prompt, crop_bgr, blacklisted_points=None, is_zoom=True)
             raw_zoom = backend.complete(zoom_msgs, crop_bgr, True)
             zdet = parse_vlm_action_details(raw_zoom)
             z_act, z_conf = zdet["action"], zdet["conf"]
-            if z_act in (ActionType.DONE, ActionType.BACK, ActionType.INPUT):
+            if z_act in (
+                ActionType.DONE,
+                ActionType.BACK,
+                ActionType.HOME,
+                ActionType.ENTER,
+                ActionType.KEYEVENT,
+                ActionType.INPUT,
+                ActionType.WAIT,
+            ):
                 action = z_act
                 input_text = zdet["text"] or input_text
+                duration_ms = zdet["duration_ms"] or duration_ms
+                keycode = zdet["keycode"] or keycode
                 conf = max(conf, z_conf)
             else:
                 pt = backproject_local_to_global(zdet["point"], actual_box)
@@ -227,6 +257,8 @@ class VLMEscalator:
             source_layer=tier,
             reason=task_prompt,
             meta={"zoom_refined": zoom_refined},
+            duration_ms=duration_ms,
+            keycode=keycode,
         )
 
     def record_outcome(self, outcome: str) -> None:
