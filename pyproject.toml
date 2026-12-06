@@ -4,8 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dt-4v"
-version = "1.2.0"
+version = "2.2.0"
 description = "Dual-Track Four-Layer Ultra-Low-Latency Android Vision Control Engine"
+authors = [
+  { name = "SpicyCarrot-99" },
+  { name = "LLLunar", email = "soaraloft2@163.com" },
+]
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"

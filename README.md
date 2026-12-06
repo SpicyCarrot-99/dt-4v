@@ -73,3 +73,7 @@ DSH proot 容器内无法直接访问 `/system/bin/app_process`，请使用本�
   ```
 
 > **小米 / HyperOS / OPPO / vivo 注意事项**：无论使用 ADB 还是 Shizuku，均需在开发者选项开启 **“USB 调试（安全设置）”**，否则系统会拦截模拟点击。
+
+## 共同作者 (Co-Authors)
+- [SpicyCarrot-99](https://github.com/SpicyCarrot-99)
+- [LLLunar (@IIIunar)](https://github.com/IIIunar)
