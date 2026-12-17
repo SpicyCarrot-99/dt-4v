@@ -25,6 +25,10 @@ jobs:
       - name: Install ffmpeg (Ubuntu)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Smoke test the installed CLI from outside the checkout
+        run: |
+          python -m pip install --no-deps .
+          python -c "import os, subprocess; subprocess.run(['dt4v', '--help'], cwd=os.environ['RUNNER_TEMP'], check=True)"
       - name: Run unit tests
         run: pytest tests/ -v
       - name: Run CLI mock smoke check & benchmark
