@@ -104,6 +104,7 @@ def _make_mock_bus():
             self.video._push_synthetic(self.video._step)
 
     class _MockProtocolBus(ProtocolBus):
+        def get_foreground_app_fresh(self) -> ForegroundApp: return self.get_foreground_app()
         def launch_intent(self, uri_or_component: str) -> bool: return True
         def get_foreground_app(self) -> ForegroundApp: return ForegroundApp(package="com.android.settings", activity=".Settings")
 
@@ -306,13 +307,14 @@ def cmd_run_flow(
                 video.stop()
 
         for i, r in enumerate(results, 1):
+            ev = {True: "verified", False: "not_verified", None: "unspecified"}[r.foreground_verified]
             pt_str = str(r.action_spec.point.to_grid1000()) if r.action_spec and r.action_spec.point else "-"
             print(
                 f"[Step {i}] success={r.success} layer={r.layer_used} pt={pt_str} "
                 f"latency={r.latency_ms:.1f}ms escalated={r.escalated} blocked={r.blocked_reason or 'none'} "
-                f"shell={r.shell_overhead_ms:.2f}ms"
+                f"shell={r.shell_overhead_ms:.2f}ms foreground_goal={ev}"
             )
-        return 0
+        return 1 if any(r.foreground_verified is False for r in results) else 0
     finally:
         utg.close()
 

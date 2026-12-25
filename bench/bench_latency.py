@@ -47,7 +47,20 @@ def _bench(name: str, fn: Callable[[], None], iters: int = 200) -> Tuple[float, 
     return p50, p95, p99
 
 
-def main() -> None:
+def report_targets(track_a_p95: float, policy_p95: float, shell_p95: float, v30_p95: float) -> int:
+    """Print every original P95 gate; the command succeeds only when all pass."""
+    results = (
+        ("Track A", track_a_p95, "<= 45.0", track_a_p95 <= 45.0),
+        ("Track A Policy", policy_p95, "<= 45.0", policy_p95 <= 45.0),
+        ("Shell-Main", shell_p95, "< 5.0", shell_p95 < 5.0),
+        ("v3.0 500-Node Hot Path", v30_p95, "< 5.0", v30_p95 < 5.0),
+    )
+    for name, value, target, passed in results:
+        print(f"{name} P95 = {value:.3f}ms (target {target}ms): {'PASS' if passed else 'FAIL'}")
+    return 0 if all(passed for _, _, _, passed in results) else 1
+
+
+def main() -> int:
     print("DT-4V Latency Benchmark (1080x2400 synthetic frame)")
     print("-" * 78)
 
@@ -179,11 +192,7 @@ def main() -> None:
     v30_p95 = bench_v30_hot_path_500_nodes()
 
     print("-" * 78)
-    print(f"Track A P95 = {track_a_p95:.3f}ms (target <= 45.0ms): {'PASS' if track_a_p95 <= 45.0 else 'FAIL'}")
-    print(f"Track A Policy P95 = {policy_p95:.3f}ms (target <= 45.0ms): {'PASS' if policy_p95 <= 45.0 else 'FAIL'}")
-    print(f"Shell-Main P95 = {shell_p95:.3f}ms (target < 5.0ms): {'PASS' if shell_p95 < 5.0 else 'FAIL'}")
-    print(f"v3.0 500-Node Hot Path P95 = {v30_p95:.3f}ms (target < 5.0ms): {'PASS' if v30_p95 < 5.0 else 'FAIL'}")
-    assert v30_p95 < 5.0, f"v3.0 500-node hot path P95 too high: {v30_p95:.3f}ms"
+    return report_targets(track_a_p95, policy_p95, shell_p95, v30_p95)
 
 
 def bench_v30_hot_path_500_nodes(n_nodes: int = 500, n_iters: int = 100) -> float:
@@ -241,4 +250,4 @@ def bench_v30_hot_path_500_nodes(n_nodes: int = 500, n_iters: int = 100) -> floa
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

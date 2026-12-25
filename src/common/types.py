@@ -71,6 +71,8 @@ class ExecutionStepResult:
     escalated: bool = False
     blocked_reason: str = ""
     shell_overhead_ms: float = 0.0
+    # None: no semantic evidence; legacy success remains a progress heuristic.
+    foreground_verified: Optional[bool] = None
 
 
 @dataclass

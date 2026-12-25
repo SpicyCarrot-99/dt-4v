@@ -26,6 +26,7 @@ from src.l0_bus.interfaces import ProtocolBus, TouchBus, VideoSource
 from src.shell.controller import ShellController
 from src.shell.stats import classify_route_track
 from src.track_b.distiller import sanitize_pii_text
+from src.track_b.foreground_goal import matches, parse_expected
 from src.track_b.l1_utg import LocalROIAnchorMatcher, SQLiteUTG, load_flow_yaml
 from src.track_b.settle_detector import SettleDetector
 from src.track_b.skill_cards import SkillCardStore, TAMProgress
@@ -403,8 +404,12 @@ class TrackBRunner:
         explicit_end_point: Optional[NormPoint] = None,
         explicit_duration_ms: int = 0,
         explicit_keycode: int = 0,
+        expected_foreground: Optional[ForegroundApp] = None,
     ) -> ExecutionStepResult:
         t0 = time.perf_counter()
+        fresh_probe = getattr(self.proto, "get_foreground_app_fresh", None)
+        if expected_foreground is not None and not callable(fresh_probe):
+            return ExecutionStepResult(False, blocked_reason="FOREGROUND_PROBE_UNAVAILABLE", foreground_verified=False)
         texts = [t for t in (anchor_texts or ([anchor_text] if anchor_text else [])) if str(t).strip()]
         anchor_text_joined = "|".join(texts)
 
@@ -484,8 +489,46 @@ class TrackBRunner:
                         return float(fn(layer_used, success, shell_ctx) or 0.0)
                 return 0.0
 
-            # P0 fix: DONE is terminal success, never an unchanged-screen failure
+            def checked_foreground(end_frame, *, fresh_frame: bool, end_hash: int) -> ExecutionStepResult:
+                # Narrow postcondition only: do not update action/tier confidence merely
+                # because an activity is visible (it might already have been visible).
+                reason = ""
+                if not fresh_frame:
+                    reason = "POSTCONDITION_FRAME_UNAVAILABLE"
+                else:
+                    guard = self.safety.check_frame(end_frame)
+                    if guard is not None:
+                        reason = guard.reason
+                    else:
+                        try:
+                            seen = fresh_probe()
+                        except Exception:
+                            seen = None
+                        if not isinstance(seen, ForegroundApp) or not seen.activity or seen.package in ("", "unknown"):
+                            reason = "FOREGROUND_PROBE_UNAVAILABLE"
+                        elif self.safety.is_red_zone_package(seen):
+                            reason = "POSTCONDITION_SENSITIVE_FOREGROUND"
+                        elif not matches(expected_foreground, seen):
+                            reason = "FOREGROUND_TARGET_NOT_OBSERVED"
+                result = ExecutionStepResult(
+                    success=not reason, foreground_verified=not reason, action_spec=spec,
+                    before_phash=before_phash, after_phash=end_hash,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0, layer_used=layer_used,
+                    blocked_reason=reason, shell_overhead_ms=total_shell_ms,
+                )
+                self._emit_trace(
+                    intent_key=intent_key, prompt=prompt, fg=fg, app_ver=app_ver, layer_used=layer_used,
+                    spec=spec, raw_pt=spec.point, tap_tr=None,
+                    state_changed=hamming_distance(before_phash, end_hash) > 4, result=result,
+                    before_frame=first_frame, after_frame=None,  # Do not persist post-action frames in this path.
+                )
+                self._step_counter += 1
+                return result
+
+            # DONE alone is a legacy completion signal, not evidence for an explicit target.
             if spec.action == ActionType.DONE:
+                if expected_foreground is not None:
+                    return checked_foreground(frame, fresh_frame=True, end_hash=before_phash)
                 total_shell_ms += _tier_rec(True)
                 res = ExecutionStepResult(
                     success=True,
@@ -507,10 +550,13 @@ class TrackBRunner:
             if spec.action == ActionType.WAIT:
                 wait_s = min(10.0, max(0.05, (spec.duration_ms or 1000) / 1000.0))
                 self._sleep_fn(wait_s)
+                old_seq = pre_seq
                 after_frame, pre_seq = self._wait_settled_frame(
                     min_seq=pre_seq, reset_detector=True, timeout_s=self.post_verify_timeout_s
                 )
                 after_phash = compute_phash64(after_frame)
+                if expected_foreground is not None:
+                    return checked_foreground(after_frame, fresh_frame=pre_seq > old_seq, end_hash=after_phash)
                 self.vlm.record_outcome("waited")
                 total_shell_ms += _tier_rec(True)
                 res = ExecutionStepResult(
@@ -564,6 +610,7 @@ class TrackBRunner:
                 return res
 
             self._execute_action(spec)
+            old_seq = pre_seq
 
             # Post-action verification: wait strictly for a newer frame (seq > pre_seq)
             after_frame, pre_seq = self._wait_settled_frame(
@@ -572,6 +619,8 @@ class TrackBRunner:
                 timeout_s=self.post_verify_timeout_s,
             )
             after_phash = compute_phash64(after_frame)
+            if expected_foreground is not None:
+                return checked_foreground(after_frame, fresh_frame=pre_seq > old_seq, end_hash=after_phash)
             after_fg = self.proto.get_foreground_app()
             state_changed = (hamming_distance(before_phash, after_phash) > 4) or (after_fg != fg)
 
@@ -788,12 +837,20 @@ class TrackBRunner:
     def run_flow(self, yaml_path: str) -> List[ExecutionStepResult]:
         self.reset_session(goal=yaml_path)
         flow = load_flow_yaml(yaml_path)
+        steps = flow.get("steps", [])
+        try:
+            goals = [parse_expected(s["expected_foreground"]) if "expected_foreground" in s else None for s in steps]
+        except ValueError as exc:
+            # Validate the full list before launching an intent or injecting any action.
+            return [ExecutionStepResult(False, blocked_reason=str(exc), foreground_verified=False)]
+        if any(goals) and not callable(getattr(self.proto, "get_foreground_app_fresh", None)):
+            return [ExecutionStepResult(False, blocked_reason="FOREGROUND_PROBE_UNAVAILABLE", foreground_verified=False)]
         intent_uri = str(flow.get("intent", "")).strip()
         if intent_uri:
             self.proto.launch_intent(intent_uri)
 
         results: List[ExecutionStepResult] = []
-        for step in flow.get("steps", []):
+        for i, step in enumerate(steps):
             roi_raw = step.get("roi")
             roi = NormBox(*roi_raw) if roi_raw else None
             try:
@@ -812,7 +869,10 @@ class TrackBRunner:
                 explicit_end_point=self._parse_end_point(step.get("end_point")),
                 explicit_duration_ms=duration_ms,
                 explicit_keycode=keycode,
+                **({"expected_foreground": goals[i]} if goals[i] is not None else {}),
             )
+            if res.blocked_reason and res.foreground_verified is None and any(goals[i:]):
+                res.foreground_verified = False  # A required target could not be checked.
             results.append(res)
             if res.blocked_reason:
                 break

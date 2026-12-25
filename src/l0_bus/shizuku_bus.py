@@ -24,6 +24,7 @@ from src.l0_bus.protocol_bridge import (
     normalize_device_serial,
     parse_app_version_from_dumpsys,
     parse_foreground_app_from_dumpsys,
+    parse_unique_focused_window,
 )
 from src.l0_bus.ring_buffer import LatestFrameRingBuffer
 from src.l0_bus.scrcpy_pipe import (
@@ -174,6 +175,10 @@ class ShizukuProtocolBridge(ProtocolBus):
             return False
         out = self._rish_shell(*args)
         return "Error" not in out and "Exception" not in out
+
+    def get_foreground_app_fresh(self) -> ForegroundApp:
+        """Re-read the focused window, without the TTL cache or resumed-activity fallback."""
+        return parse_unique_focused_window(self._rish_shell("dumpsys", "window", "displays"))
 
     def get_foreground_app(self) -> ForegroundApp:
         now = time.perf_counter()

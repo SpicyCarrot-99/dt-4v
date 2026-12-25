@@ -38,6 +38,15 @@ def parse_foreground_app_from_dumpsys(win_out: str, act_out: str = "") -> Foregr
     return ForegroundApp(package=m.group(1), activity=m.group(2)) if m else ForegroundApp(package="unknown")
 
 
+def parse_unique_focused_window(win_out: str) -> ForegroundApp:
+    """Strict postcondition probe. Never substitute an underlying resumed app for a system overlay."""
+    lines = [line.strip() for line in (win_out or "").splitlines() if line.strip().startswith("mCurrentFocus=")]
+    if len(lines) != 1:
+        return ForegroundApp("unknown")
+    match = re.fullmatch(r"mCurrentFocus=Window\{[^\s{}]+\s+u\d+\s+([^\s/{}]+)/([^\s/{}]+)\}", lines[0])
+    return ForegroundApp(*match.groups()) if match else ForegroundApp("unknown")
+
+
 _ANDROID_PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
 
 
@@ -167,6 +176,10 @@ class AdbProtocolBridge(ProtocolBus):
             return False
         out = self._adb_shell(*args)
         return "Error" not in out and "Exception" not in out
+
+    def get_foreground_app_fresh(self) -> ForegroundApp:
+        """Re-read the focused window, without the TTL cache or resumed-activity fallback."""
+        return parse_unique_focused_window(self._adb_shell("dumpsys", "window", "displays"))
 
     def get_foreground_app(self) -> ForegroundApp:
         now = time.perf_counter()
