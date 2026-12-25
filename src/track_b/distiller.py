@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -209,16 +210,55 @@ def mdl_compress_skills(cards: List[SkillCard], rho: float = 0.9) -> List[SkillC
     return kept
 
 
+def _route_signature(card: SkillCard) -> List[Tuple[str, str]]:
+    return [(s.intent_key, s.action) for s in card.steps]
+
+
+def _fresh_route_case(card: SkillCard, rows: Sequence[Dict[str, Any]], cutoff: float) -> Optional[bool]:
+    """One session can attest a revoked route only with a complete, fresh run of its steps."""
+    route = _route_signature(card)
+    if not route:
+        return None
+    intents = {key for key, _ in route}
+    observed = []
+    for row in rows:
+        try:
+            ts = float(row.get("created_at") or row.get("timestamp") or 0.0)
+        except (TypeError, ValueError, OverflowError):
+            ts = 0.0
+        if not math.isfinite(ts) or ts <= cutoff or row.get("package") != card.package:
+            observed.append(None)  # Never bridge a stale step or another package.
+            continue
+        key = row.get("intent_key")
+        if isinstance(key, str) and key in intents and row.get("success") != 1:  # SQLite 0/1 or JSON boolean.
+            return False  # Keep fresh negative evidence, even for an unfinished route.
+        observed.append((key, row.get("action")))
+    for start in range(len(observed) - len(route) + 1):
+        if card.activity and rows[start].get("activity") != card.activity:
+            continue
+        if observed[start:start + len(route)] == route:
+            return True
+    return None  # An incomplete or unrelated session is not a transfer case.
+
+
 def _build_fgse_suites(
     card: SkillCard,
     traces_by_session: Dict[str, List[Dict[str, Any]]],
     existing_cards: Sequence[SkillCard],
+    *,
+    after_ts: Optional[float] = None,
 ) -> Tuple[List[bool], List[bool], List[bool]]:
     """Build transfer, falsification, and regression suites from session traces and existing certified cards."""
     card_intents = {s.intent_key for s in card.steps}
     transfer_cases: List[bool] = []
     falsification_cases: List[bool] = []
     for raw_steps in traces_by_session.values():
+        if after_ts is not None:
+            outcome = _fresh_route_case(card, raw_steps, after_ts)
+            if outcome is not None:
+                transfer_cases.append(outcome)
+                falsification_cases.append(not outcome)
+            continue
         if not raw_steps:
             continue
         pkg = str(raw_steps[0].get("package") or "unknown")
@@ -324,13 +364,8 @@ def run_offline_distillation(
                 for rec in anon_records:
                     _add_step(anon_sid, rec)
 
-    session_max_ts: Dict[str, float] = {}
-    for sid, rows in traces_by_session.items():
+    for rows in traces_by_session.values():
         rows.sort(key=lambda r: (int(r.get("step_idx", 0)), int(r.get("id", 0))))
-        session_max_ts[sid] = max(
-            (float(r.get("created_at") or r.get("timestamp") or 0.0) for r in rows),
-            default=0.0,
-        )
 
     store = SkillCardStore(utg.conn)
     all_existing = {c.skill_id: c for c in store.list_skill_cards(only_certified=False)}
@@ -346,14 +381,16 @@ def run_offline_distillation(
         prev = all_existing.get(c.skill_id)
         is_revoked = prev is not None and (prev.falsified_count >= 3 or prev.revoked_at > 0.0)
         if is_revoked:
+            # The stable ID alone does not identify every action in a long route.
+            if _route_signature(c) != _route_signature(prev):
+                revoked_preserved += 1
+                fgse_rejected += 1
+                continue
             cutoff = float(prev.revoked_at or prev.updated_at or 0.0)
-            fresh_traces = {
-                sid: rows
-                for sid, rows in traces_by_session.items()
-                if session_max_ts.get(sid, 0.0) > cutoff
-            }
-            t_cases, f_cases, r_cases = _build_fgse_suites(c, fresh_traces, existing_certified)
-            if len(t_cases) < min_req:
+            t_cases, f_cases, r_cases = _build_fgse_suites(
+                c, traces_by_session, existing_certified, after_ts=cutoff,
+            )
+            if sum(t_cases) < min_req:
                 revoked_preserved += 1
                 fgse_rejected += 1
                 continue
