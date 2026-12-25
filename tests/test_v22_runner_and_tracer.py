@@ -133,6 +133,56 @@ def test_tracer_writes_jsonl_and_annotated_downscaled_images(tmp_path) -> None:
     assert json.loads(lines[1])["before_image"] is None
 
 
+def test_cli_reusing_trace_dir_keeps_old_image_references(tmp_path) -> None:
+    d = tmp_path / "traces" / "latest"  # Same directory used by the DSH plugin.
+    args = ["do", "open settings", "--mock", "--max-steps", "1",
+            "--db", str(tmp_path / "mock.db"), "--trace-dir", str(d)]
+    assert main(args) == 0
+    first_line, = (d / "trace.jsonl").read_text(encoding="utf-8").splitlines()
+    old = json.loads(first_line)
+    old_images = {old[k]: (d / old[k]).read_bytes() for k in ("before_image", "after_image")}
+
+    assert main(args) == 0
+    lines = (d / "trace.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2 and lines[0] == first_line
+    new = json.loads(lines[1])
+    assert new["step_index"] == old["step_index"] == 1  # Step numbers remain per run.
+    for k in ("before_image", "after_image"):
+        assert new[k] not in old_images
+        assert (d / new[k]).is_file()
+    for name, image in old_images.items():
+        assert (d / name).read_bytes() == image
+
+
+def test_independent_tracers_do_not_clobber_concurrent_or_orphan_images(tmp_path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    orphan = tmp_path / "step_001_before.jpg"
+    orphan.write_bytes(b"original")
+    shades = [20, 120, 220]
+    start = Barrier(len(shades))
+
+    def trace(shade: int) -> None:
+        tracer = SessionTracer(str(tmp_path))
+        image = np.full((8, 8, 3), shade, dtype=np.uint8)
+        start.wait(timeout=10)
+        tracer.record_step(intent_key=str(shade), before_frame=image, after_frame=255 - image)
+
+    with ThreadPoolExecutor(max_workers=len(shades)) as pool:
+        list(pool.map(trace, shades))
+    assert orphan.read_bytes() == b"original"
+    rows = [json.loads(line) for line in (tmp_path / "trace.jsonl").read_text().splitlines()]
+    assert sorted(int(row["intent_key"]) for row in rows) == shades
+    names = {row[k] for row in rows for k in ("before_image", "after_image")}
+    assert len(names) == 2 * len(shades)
+    for row in rows:
+        shade = int(row["intent_key"])
+        for key, value in (("before_image", shade), ("after_image", 255 - shade)):
+            image = cv2.imread(str(tmp_path / row[key]))
+            assert image is not None and np.all(image == value)
+
+
 def test_tracer_never_raises_on_bad_inputs(tmp_path) -> None:
     blocker = tmp_path / "file_not_dir"
     blocker.write_text("x")

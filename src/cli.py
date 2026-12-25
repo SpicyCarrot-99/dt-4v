@@ -10,6 +10,7 @@ import os
 import sys
 from typing import Any, List, Optional, Tuple
 
+from src.common import FlowLaunchError
 from src.common.env import is_vlm_env_configured, load_dotenv_file
 
 
@@ -104,6 +105,7 @@ def _make_mock_bus():
             self.video._push_synthetic(self.video._step)
 
     class _MockProtocolBus(ProtocolBus):
+        def get_foreground_app_fresh(self) -> ForegroundApp: return self.get_foreground_app()
         def launch_intent(self, uri_or_component: str) -> bool: return True
         def get_foreground_app(self) -> ForegroundApp: return ForegroundApp(package="com.android.settings", activity=".Settings")
 
@@ -306,13 +308,14 @@ def cmd_run_flow(
                 video.stop()
 
         for i, r in enumerate(results, 1):
+            ev = {True: "verified", False: "not_verified", None: "unspecified"}[r.foreground_verified]
             pt_str = str(r.action_spec.point.to_grid1000()) if r.action_spec and r.action_spec.point else "-"
             print(
                 f"[Step {i}] success={r.success} layer={r.layer_used} pt={pt_str} "
                 f"latency={r.latency_ms:.1f}ms escalated={r.escalated} blocked={r.blocked_reason or 'none'} "
-                f"shell={r.shell_overhead_ms:.2f}ms"
+                f"shell={r.shell_overhead_ms:.2f}ms foreground_goal={ev}"
             )
-        return 0
+        return 1 if any(r.foreground_verified is False for r in results) else 0
     finally:
         utg.close()
 
@@ -683,7 +686,34 @@ def cmd_shell_reset(package: Optional[str], reset_all: bool, db_path: str) -> in
         ctrl.close()
 
 
+def _distinct_report_paths(db_path: str, *outputs: Optional[str]) -> bool:
+    """Catch accidental output collisions before opening SQLite or starting exploration."""
+    db = os.path.realpath(db_path)
+    reserved = [db + suffix for suffix in ("", "-wal", "-shm", "-journal")]
+    for output in outputs:
+        if output is None:
+            continue
+        candidate = os.path.realpath(output)
+        for path in reserved:
+            collides = os.path.normcase(candidate) == os.path.normcase(path)
+            if not collides:
+                try:
+                    collides = os.path.samefile(candidate, path)  # includes hard links
+                except FileNotFoundError:
+                    pass  # A new output (or an inactive sidecar) need not exist yet.
+                except OSError as exc:
+                    print(f"Error: cannot verify output path {output!r}: {exc}", file=sys.stderr)
+                    return False
+            if collides:
+                print(f"Error: output path {output!r} conflicts with {path!r}.", file=sys.stderr)
+                return False
+        reserved.append(candidate)
+    return True
+
+
 def cmd_shell_export(out_path: str, package: Optional[str], db_path: str) -> int:
+    if not _distinct_report_paths(db_path, out_path):
+        return 2
     if not os.path.exists(db_path):
         print(f"Error: database not found: {db_path}", file=sys.stderr)
         return 2
@@ -761,6 +791,8 @@ def cmd_tree_status(package: Optional[str], db_path: str) -> int:
 
 
 def cmd_tree_export(out_path: str, package: Optional[str], db_path: str) -> int:
+    if not _distinct_report_paths(db_path, out_path):
+        return 2
     if not os.path.exists(db_path):
         print(f"Error: database not found: {db_path}", file=sys.stderr)
         return 2
@@ -821,6 +853,8 @@ def cmd_tree_summarize(
     out_md: Optional[str],
     package: Optional[str],
 ) -> int:
+    if not _distinct_report_paths(db_path, out_md):
+        return 2
     if not os.path.exists(db_path):
         print(f"Error: database not found: {db_path}", file=sys.stderr)
         return 2
@@ -898,6 +932,8 @@ def cmd_tree_export_delta(
     package: Optional[str] = None,
     db_path: str = "dt4v_utg.db",
 ) -> int:
+    if not _distinct_report_paths(db_path, out_path):
+        return 2
     if not os.path.exists(db_path):
         print(f"Error: database not found: {db_path}", file=sys.stderr)
         return 2
@@ -973,6 +1009,8 @@ def cmd_explore(
     no_shell: bool,
     strict_l1: bool = False,
 ) -> int:
+    if not _distinct_report_paths(db_path, out_bundle, out_md):
+        return 2
     import yaml
     from src.l0_bus.factory import create_l0_bus
     from src.shell.controller import ShellController
@@ -1067,6 +1105,14 @@ def cmd_explore(
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    try:
+        return _main(argv)
+    except FlowLaunchError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+def _main(argv: Optional[list[str]]) -> int:
     load_dotenv_file()
     parser = argparse.ArgumentParser(prog="dt4v", description="DT-4V Android Vision Control Engine CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)

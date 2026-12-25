@@ -7,7 +7,6 @@ import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import cv2
 import numpy as np
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -15,6 +14,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.common.coords import NormPoint
+from bench.replay_fixture import TASKS, ReplayScene, locate, visible_goal
 from src.common.imaging import compute_grid_sig_384, compute_phash64
 from src.common.types import ForegroundApp, FramePacket
 from src.l0_bus.interfaces import ProtocolBus, TouchBus, VideoSource
@@ -28,22 +28,30 @@ from src.track_b.vlm_escalator import MockVLMBackend, VLMEscalator
 class _ReplayVideo(VideoSource):
     def __init__(self) -> None:
         self.rb = LatestFrameRingBuffer()
-        self.push_state(0)
+        self.scene = ReplayScene()
+        self.reset()
 
-    def push_state(self, idx: int) -> None:
-        img = np.full((400, 200, 3), 240, dtype=np.uint8)
-        if idx % 2 == 0:
-            cv2.rectangle(img, (20, 40), (180, 120), (30, 80, 200), -1)
-        else:
-            cv2.circle(img, (100, 280), 50, (20, 180, 60), -1)
-        self.rb.push(img)
+    def reset(self) -> None:
+        self.scene.reset()
+        self.rb.push(self.scene.frame)
+
+    def tap(self, pt: NormPoint) -> None:
+        self.scene.tap(*pt.to_pixel(*self.get_resolution()))
+        self.rb.push(self.scene.frame)
+
+    def reached(self, key: str) -> bool:
+        pkt = self.rb.get_latest()
+        return pkt is not None and visible_goal(pkt.frame, key, self.scene.viewport)
 
     def start(self) -> None: pass
     def stop(self) -> None: pass
     def get_latest_frame(self) -> Optional[FramePacket]: return self.rb.get_latest()
     def wait_for_frame(self, after_seq: int = 0, timeout: float = 1.0) -> Optional[FramePacket]:
+        # Replay redraw: supply a genuinely newer frame of the same scene to the settle detector.
+        if self.rb.seq <= after_seq:
+            self.rb.push(self.scene.frame)
         return self.rb.get_latest()
-    def get_resolution(self) -> Tuple[int, int]: return (200, 400)
+    def get_resolution(self) -> Tuple[int, int]: return self.scene.width, self.scene.height
 
 
 class _ReplayTouch(TouchBus):
@@ -51,7 +59,7 @@ class _ReplayTouch(TouchBus):
         self.video = video
 
     def tap(self, pt: NormPoint, humanize: bool = False) -> None:
-        self.video.push_state(1)
+        self.video.tap(pt)
 
     def swipe(self, *a, **kw) -> None: pass
     def press_back(self) -> None: pass
@@ -64,14 +72,7 @@ class _ReplayProto(ProtocolBus):
 
 
 def run_eval() -> Dict[str, object]:
-    tasks = [
-        ("open_wifi", "Tap Wi-Fi"),
-        ("open_display", "Tap Display"),
-        ("open_battery", "Tap Battery"),
-        ("open_sound", "Tap Sound"),
-        ("open_storage", "Tap Storage"),
-        ("open_security", "Tap Security"),
-    ]
+    tasks = TASKS
 
     with tempfile.TemporaryDirectory() as td:
         # 1. Pure VLM baseline (no L1 UTG, no Soft Priors)
@@ -81,7 +82,7 @@ def run_eval() -> Dict[str, object]:
         def base_handler(prompt: str, img: np.ndarray, is_zoom: bool) -> str:
             nonlocal vlm_calls_base
             vlm_calls_base += 1
-            return '{"action":"tap","xy":[500,500],"conf":0.92}'
+            return json.dumps({"action": "tap", "xy": locate(prompt, img), "conf": 0.92})
 
         utg_base = SQLiteUTG(str(Path(td) / "base.db"))
         vid_b = _ReplayVideo()
@@ -92,9 +93,9 @@ def run_eval() -> Dict[str, object]:
         )
         runner_b.settle.settle_s = 0.0
         for ik, pr in tasks:
-            vid_b.push_state(0)
+            vid_b.reset()
             r = runner_b.run_step(ik, pr, force_tier="l15")
-            if r.success:
+            if r.success and vid_b.reached(ik):
                 base_ok += 1
         utg_base.close()
 
@@ -107,9 +108,9 @@ def run_eval() -> Dict[str, object]:
         def v31_handler(prompt: str, img: np.ndarray, is_zoom: bool) -> str:
             nonlocal vlm_calls_v31, soft_prior_hits
             vlm_calls_v31 += 1
-            if "SoftPrior:" in prompt or "Tap " in prompt:
+            if "SoftPrior:" in prompt:
                 soft_prior_hits += 1
-            return '{"action":"tap","xy":[500,500],"conf":0.95,"hint_applicable":false}'
+            return json.dumps({"action": "tap", "xy": locate(prompt, img), "conf": 0.95, "hint_applicable": False})
 
         utg_v31 = SQLiteUTG(str(Path(td) / "v31.db"))
         vid_v = _ReplayVideo()
@@ -119,8 +120,9 @@ def run_eval() -> Dict[str, object]:
             grid_sig_384=compute_grid_sig_384(pkt.frame),
         )
         # Seed 4 high-confidence L1 edges (n_eff >= 10, p_route >= 0.70)
-        for ik, _ in tasks[:4]:
-            utg_v31.upsert_edge(sid, ik, "tap", NormPoint(0.5, 0.5), dst_state_id=sid, confidence=0.95)
+        for ik, pr in tasks[:4]:
+            x, y = locate("Goal: " + pr + ".", pkt.frame)
+            utg_v31.upsert_edge(sid, ik, "tap", NormPoint(x / 1000, y / 1000), confidence=0.95)
             for _ in range(12):
                 utg_v31.record_edge_success(sid, ik)
 
@@ -144,9 +146,9 @@ def run_eval() -> Dict[str, object]:
         )
         runner_v.settle.settle_s = 0.0
         for ik, pr in tasks:
-            vid_v.push_state(0)
+            vid_v.reset()
             r = runner_v.run_step(ik, pr)
-            if r.success:
+            if r.success and vid_v.reached(ik):
                 v31_ok += 1
             if r.layer_used == "l1_utg":
                 l1_hits += 1
@@ -157,8 +159,9 @@ def run_eval() -> Dict[str, object]:
     reduction = ((vlm_calls_base - vlm_calls_v31) / float(max(1, vlm_calls_base))) * 100.0
     base_rate = base_ok / float(len(tasks))
     v31_rate = v31_ok / float(len(tasks))
-    passed = (vlm_calls_v31 < vlm_calls_base) and (l1_hits >= 4) and (v31_rate >= base_rate)
+    passed = (vlm_calls_v31 < vlm_calls_base) and (l1_hits >= 4) and (base_ok == v31_ok == len(tasks))
     return {
+        "scope": "synthetic replay only; mock-call counts are not device success or monetary cost",
         "tasks_total": len(tasks),
         "vlm_calls_baseline": vlm_calls_base,
         "vlm_calls_v31": vlm_calls_v31,

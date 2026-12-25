@@ -29,6 +29,20 @@ Copy-Item .env.example .env
 .\.venv\Scripts\python.exe -m src.cli run-flow flows\demo_settings.yaml
 ```
 
+### 明确校验导航终点（可选）
+
+只有在预期终点是**某个独立 Android Activity** 时，才给 YAML 步骤加 `expected_foreground`。
+例如以下仅为形状示例；请使用目标设备实际可观察的组件名，不要假定不同厂商设置页相同：
+
+```yaml
+steps:
+  - id: return_to_home
+    action: back
+    expected_foreground: {package: com.example.demo, activity: .Home}
+```
+
+两个字段都是区分大小写的精确匹配。校验只承诺“校验时指定窗口获得焦点”，不承诺动作造成了跳转，也不证明同一 Activity 内的选项、对话框或业务操作已经完成。显式校验会重新读取系统焦点，不接受缓存、仅有后台 resumed Activity、歧义焦点或仅画面变化。证据缺失、未命中或安全拦截会停止流程，不重试这个动作；`run-flow` 对未验证的必需目标返回非零。不把这类观测写成动作有效性的训练数据。旧流程保持原有行为；`foreground_goal=unspecified` 的 `success` 是进度信号，**不是目标已验证**。模拟输出不是设备证据。
+
 ## 手机端脱机模式（免电脑：DSH proot Ubuntu / Termux）
 
 ### 方式 A：DSH proot Ubuntu（推荐：一键装机 + 无线调试回环 ADB）
@@ -61,7 +75,7 @@ DSH proot 容器内无法直接访问 `/system/bin/app_process`，请使用本�
 - **v3.1 韧性自愈与增量同步**：`scrcpy` 断流指数退避重连、屏幕唤醒/安全区解析、不活跃状态裁剪（`prune_inactive_states`）、带 SHA-256 校验与 `SAVEPOINT` 原子回滚的增量包（`tree export-delta` / `tree apply-delta`），以及离线闭环回放评估（`bench/eval_replay.py`）。
 - **v3.0 掩码 UTG、Skill Cards 与严格门禁**：384-bit 静态掩码抗动态信息流、`wilson95_lcb`/`beta_lcb90` 保守路由、`tree distill` / `tree skills` 离线蒸馏与 FGSE 认证 Soft Priors、以及 `--strict-l1` 严格反射门禁。
 - **v2.3 Base 探索与主树归并**：支持 `explore` 多轮自动构建 Base UTG + Shell bundle，以及 `tree status|export|merge|summarize` 跨设备/多轮贡献合并与 Markdown 经验总结。
-- **v2.2 手势扩展与留痕**：支持 `long_press` / `home` / `enter` / `keyevent` / `wait` 动作，修复 `ActionType.DONE` 提前结束与跨目标 UTG 隔离；`do` / `run-flow` / `auto --goal` 支持 `--trace-dir` 输出每步 JSONL 与标注缩略图。
+- **v2.2 手势扩展与留痕**：支持 `long_press` / `home` / `enter` / `keyevent` / `wait` 动作，修复 `ActionType.DONE` 提前结束与跨目标 UTG 隔离；`do` / `run-flow` / `auto --goal` 支持 `--trace-dir` 输出每步 JSONL 与标注缩略图。复用同一目录时，新步骤追加到 `trace.jsonl`，不会覆盖旧缩略图；请按记录中的 `before_image` / `after_image` 文件名回看。
 - **v2.1 在线路由与自愈**：Shell-Main 新增 `P_route` 分层在线路由（按 package/activity/tier 统计 Beta 成功率，14 天衰减、`app_version` 变更重置，L1.5 长期失败时直接跳过并每 8 次探测一次）；L1 UTG 边连续失败 3 次自动降级；记忆可通过 `shell export` / `shell import` 迁移；`tools/crop_roi.py --detect-hsv --export-policy` 可从截图 ROI 自动生成 Track A 策略 YAML。
 - **v2.0 Shell CLI 与常用工具**：
   ```powershell

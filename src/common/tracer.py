@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import time
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -62,8 +63,25 @@ class SessionTracer:
             if not self._ensure_dir():
                 return None
             path = os.path.join(self.trace_dir, name)
-            ok = cv2.imwrite(path, img, [cv2.IMWRITE_JPEG_QUALITY, 75])
-            return name if ok else None
+            ok, jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
+            if not ok:
+                return None
+            # Counters restart per run, but the JSONL (and plugin's traces/latest)
+            # is shared. Reserve instead of replacing an image from another run.
+            try:
+                out = open(path, "xb")
+            except FileExistsError:
+                out = tempfile.NamedTemporaryFile(
+                    dir=self.trace_dir, prefix=os.path.splitext(name)[0] + "_",
+                    suffix=".jpg", delete=False,
+                )
+            try:
+                with out:
+                    out.write(jpeg)
+            except OSError:
+                os.unlink(out.name)  # Only the file this writer exclusively created.
+                raise
+            return os.path.basename(out.name)
         except Exception:
             return None
 

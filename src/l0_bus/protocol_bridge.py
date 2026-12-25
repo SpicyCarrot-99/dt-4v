@@ -25,6 +25,19 @@ def build_intent_shell_args(uri_or_component: str) -> List[str]:
     return ["monkey", "-p", target, "-c", "android.intent.category.LAUNCHER", "1"]
 
 
+def launch_receipt_ok(args: List[str], output: str) -> bool:
+    """Recognize a launch acknowledgement, not proof of the resulting foreground."""
+    if not args or not output.strip():
+        return False
+    lines = [line.strip() for line in output.splitlines()]
+    if any(re.search(r"^(?:error(?:[:\s]|$)|exception|[\w.]*exception:|.*\bmonkey aborted\b)", line, re.I)
+           for line in lines):
+        return False
+    if args[0] == "am":
+        return any(line.startswith("Starting: Intent {") for line in lines)
+    return args[0] == "monkey" and "Events injected: 1" in lines
+
+
 def parse_foreground_app_from_dumpsys(win_out: str, act_out: str = "") -> ForegroundApp:
     """Parse foreground (package, activity) from dumpsys window/activity output."""
     m = re.search(r"mCurrentFocus=Window\{[^\s]+\s+u\d+\s+([^\s/]+)/([^\s\}]+)", win_out)
@@ -36,6 +49,15 @@ def parse_foreground_app_from_dumpsys(win_out: str, act_out: str = "") -> Foregr
             act_out,
         )
     return ForegroundApp(package=m.group(1), activity=m.group(2)) if m else ForegroundApp(package="unknown")
+
+
+def parse_unique_focused_window(win_out: str) -> ForegroundApp:
+    """Strict postcondition probe. Never substitute an underlying resumed app for a system overlay."""
+    lines = [line.strip() for line in (win_out or "").splitlines() if line.strip().startswith("mCurrentFocus=")]
+    if len(lines) != 1:
+        return ForegroundApp("unknown")
+    match = re.fullmatch(r"mCurrentFocus=Window\{[^\s{}]+\s+u\d+\s+([^\s/{}]+)/([^\s/{}]+)\}", lines[0])
+    return ForegroundApp(*match.groups()) if match else ForegroundApp("unknown")
 
 
 _ANDROID_PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
@@ -140,7 +162,7 @@ class AdbProtocolBridge(ProtocolBus):
         self._app_version_cache: Dict[str, Tuple[str, float]] = {}
         self._device_id_cache: Optional[Tuple[str, float]] = None
 
-    def _adb_shell(self, *args: str, timeout: float = 3.0) -> str:
+    def _adb_shell(self, *args: str, timeout: float = 3.0, launch: bool = False) -> str:
         if not self.adb_path:
             return ""
         cmd = [self.adb_path]
@@ -157,6 +179,10 @@ class AdbProtocolBridge(ProtocolBus):
                 errors="replace",
                 timeout=timeout,
             )
+            if launch:
+                if proc.returncode != 0:
+                    return ""
+                return (proc.stdout or "") + "\n" + (proc.stderr or "")
             return proc.stdout or ""
         except Exception:
             return ""
@@ -165,8 +191,12 @@ class AdbProtocolBridge(ProtocolBus):
         args = build_intent_shell_args(uri_or_component)
         if not args:
             return False
-        out = self._adb_shell(*args)
-        return "Error" not in out and "Exception" not in out
+        out = self._adb_shell(*args, launch=True)
+        return launch_receipt_ok(args, out)
+
+    def get_foreground_app_fresh(self) -> ForegroundApp:
+        """Re-read the focused window, without the TTL cache or resumed-activity fallback."""
+        return parse_unique_focused_window(self._adb_shell("dumpsys", "window", "displays"))
 
     def get_foreground_app(self) -> ForegroundApp:
         now = time.perf_counter()

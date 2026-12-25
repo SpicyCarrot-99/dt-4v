@@ -20,10 +20,12 @@ from src.common.types import ForegroundApp, FramePacket
 from src.l0_bus.interfaces import ProtocolBus, VideoSource
 from src.l0_bus.protocol_bridge import (
     build_intent_shell_args,
+    launch_receipt_ok,
     is_valid_android_package,
     normalize_device_serial,
     parse_app_version_from_dumpsys,
     parse_foreground_app_from_dumpsys,
+    parse_unique_focused_window,
 )
 from src.l0_bus.ring_buffer import LatestFrameRingBuffer
 from src.l0_bus.scrcpy_pipe import (
@@ -148,7 +150,7 @@ class ShizukuProtocolBridge(ProtocolBus):
         self._app_version_cache: Dict[str, Tuple[str, float]] = {}
         self._device_id_cache: Optional[Tuple[str, float]] = None
 
-    def _rish_shell(self, *args: str, timeout: float = 3.0) -> str:
+    def _rish_shell(self, *args: str, timeout: float = 3.0, launch: bool = False) -> str:
         if self._runner is not None:
             return self._runner(list(args), timeout)
         if not self.rish_path:
@@ -164,6 +166,10 @@ class ShizukuProtocolBridge(ProtocolBus):
                 env=_rish_env(),
                 timeout=timeout,
             )
+            if launch:
+                if proc.returncode != 0:
+                    return ""
+                return (proc.stdout or "") + "\n" + (proc.stderr or "")
             return proc.stdout or ""
         except Exception:
             return ""
@@ -172,8 +178,12 @@ class ShizukuProtocolBridge(ProtocolBus):
         args = build_intent_shell_args(uri_or_component)
         if not args:
             return False
-        out = self._rish_shell(*args)
-        return "Error" not in out and "Exception" not in out
+        out = self._rish_shell(*args, launch=True)
+        return launch_receipt_ok(args, out)
+
+    def get_foreground_app_fresh(self) -> ForegroundApp:
+        """Re-read the focused window, without the TTL cache or resumed-activity fallback."""
+        return parse_unique_focused_window(self._rish_shell("dumpsys", "window", "displays"))
 
     def get_foreground_app(self) -> ForegroundApp:
         now = time.perf_counter()
