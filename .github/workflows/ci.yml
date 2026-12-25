@@ -3,8 +3,8 @@ name: DT-4V CI
 on:
   push:
     branches: [ main ]
-  pull_request:
-    branches: [ main ]
+  # Stacked PRs can target another feature branch before main.
+  pull_request: {}
 
 jobs:
   test:
