@@ -10,6 +10,7 @@ import os
 import sys
 from typing import Any, List, Optional, Tuple
 
+from src.common import FlowLaunchError
 from src.common.env import is_vlm_env_configured, load_dotenv_file
 
 
@@ -1104,6 +1105,14 @@ def cmd_explore(
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    try:
+        return _main(argv)
+    except FlowLaunchError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+def _main(argv: Optional[list[str]]) -> int:
     load_dotenv_file()
     parser = argparse.ArgumentParser(prog="dt4v", description="DT-4V Android Vision Control Engine CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)

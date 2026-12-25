@@ -11,6 +11,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tu
 import cv2
 import numpy as np
 
+from src.common import FlowLaunchError
 from src.common.coords import NormBox, NormPoint
 from src.common.imaging import (
     compute_grid_sig_384,
@@ -847,7 +848,14 @@ class TrackBRunner:
             return [ExecutionStepResult(False, blocked_reason="FOREGROUND_PROBE_UNAVAILABLE", foreground_verified=False)]
         intent_uri = str(flow.get("intent", "")).strip()
         if intent_uri:
-            self.proto.launch_intent(intent_uri)
+            # A failed launch leaves the *previous* app on screen. Do not ground
+            # even one step there, or let batch modes count it as a finished flow.
+            try:
+                acknowledged = self.proto.launch_intent(intent_uri)
+            except Exception as exc:
+                raise FlowLaunchError("FLOW_INTENT_NOT_ACKNOWLEDGED") from exc
+            if acknowledged is not True:
+                raise FlowLaunchError("FLOW_INTENT_NOT_ACKNOWLEDGED")
 
         results: List[ExecutionStepResult] = []
         for i, step in enumerate(steps):
